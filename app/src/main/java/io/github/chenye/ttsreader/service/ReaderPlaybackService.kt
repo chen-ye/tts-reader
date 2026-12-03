@@ -1,0 +1,599 @@
+package io.github.chenye.ttsreader.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.media.MediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import io.github.chenye.ttsreader.R
+import io.github.chenye.ttsreader.model.DocumentRepository
+import io.github.chenye.ttsreader.model.SentenceSegment
+import io.github.chenye.ttsreader.model.TextProgressMapper
+import io.github.chenye.ttsreader.storage.ReaderPreferences
+import io.github.chenye.ttsreader.tts.PlaybackEngineState
+import io.github.chenye.ttsreader.tts.TtsLookaheadEngine
+import io.github.chenye.ttsreader.ui.ReaderActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+
+data class PlaybackSnapshot(
+    val documentId: String? = null,
+    val title: String = "",
+    val isPlaying: Boolean = false,
+    val isBuffering: Boolean = false,
+    val currentSentenceIndex: Int = 0,
+    val currentCharOffsetInSentence: Int = 0,
+    val activeWordRange: IntRange? = null,
+    val progressPercent: Int = 0,
+    val bufferedAheadMs: Long = 0L,
+    val totalSentences: Int = 0,
+    val statusError: String? = null,
+)
+
+class ReaderPlaybackService : Service() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private lateinit var preferences: ReaderPreferences
+    private lateinit var engine: TtsLookaheadEngine
+    private lateinit var mediaSession: MediaSession
+    private lateinit var audioManager: AudioManager
+    private lateinit var notificationManager: NotificationManager
+
+    private var focusRequest: AudioFocusRequest? = null
+    private var hasAudioFocus = false
+    private var wasPlayingBeforeTransientLoss = false
+    private var seekDebounceJob: Job? = null
+    private var loadedDocumentKey: String? = null
+    private var foregroundStarted = false
+    private var lastSessionStateKey: SessionStateKey? = null
+    private var lastNotificationKey: NotificationKey? = null
+
+    private data class SessionStateKey(
+        val stateCode: Int,
+        val percent: Int,
+    )
+
+    private data class NotificationKey(
+        val docId: String?,
+        val isPlaying: Boolean,
+        val isBuffering: Boolean,
+        val sentenceIndex: Int,
+        val percent: Int,
+        val totalSentences: Int,
+    )
+
+    private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                hasAudioFocus = false
+                wasPlayingBeforeTransientLoss = false
+                engine.pause()
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                if (engine.state.value.isPlaying) {
+                    wasPlayingBeforeTransientLoss = true
+                    engine.pause()
+                }
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                hasAudioFocus = true
+                if (wasPlayingBeforeTransientLoss) {
+                    wasPlayingBeforeTransientLoss = false
+                    engine.playOrResume()
+                }
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        preferences = ReaderPreferences.getInstance(applicationContext)
+        engine = TtsLookaheadEngine(applicationContext)
+        audioManager = getSystemService(AudioManager::class.java)
+        notificationManager = getSystemService(NotificationManager::class.java)
+        ensureNotificationChannel()
+
+        val sessionPendingIntent = PendingIntent.getActivity(
+            applicationContext,
+            10,
+            Intent(applicationContext, ReaderActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        mediaSession = MediaSession(applicationContext, "TtsReaderSession").apply {
+            setSessionActivity(sessionPendingIntent)
+            setCallback(
+                object : MediaSession.Callback() {
+                    override fun onPlay() {
+                        handlePlay()
+                    }
+
+                    override fun onPause() {
+                        handlePause()
+                    }
+
+                    override fun onStop() {
+                        handleStop()
+                    }
+
+                    override fun onSkipToPrevious() {
+                        handleSkipRelative(-1)
+                    }
+
+                    override fun onSkipToNext() {
+                        handleSkipRelative(1)
+                    }
+
+                    override fun onSeekTo(pos: Long) {
+                        scheduleDebouncedSeek(pos)
+                    }
+
+                    override fun onCustomAction(action: String, extras: Bundle?) {
+                        when (action) {
+                            ACTION_REWIND_15S -> engine.seekByAudioMs(-SEEK_STEP_MS)
+                            ACTION_FORWARD_15S -> engine.seekByAudioMs(SEEK_STEP_MS)
+                        }
+                    }
+                },
+            )
+            isActive = true
+        }
+
+        serviceScope.launch {
+            preferences.settings.collectLatest { settings ->
+                engine.updateSettings(
+                    newEnginePackage = settings.enginePackage,
+                    newVoiceName = settings.voiceName,
+                    newSpeechRate = settings.speechRate,
+                    newPitch = settings.pitch,
+                )
+            }
+        }
+
+        serviceScope.launch {
+            DocumentRepository.state.collectLatest { docState ->
+                syncDocument(
+                    docId = docState.activeDocument?.id,
+                    segments = docState.segments,
+                    title = docState.activeDocument?.title.orEmpty(),
+                    sourceLabel = docState.activeDocument?.sourceLabel.orEmpty(),
+                )
+            }
+        }
+
+        serviceScope.launch {
+            engine.state.collectLatest { engineState ->
+                publishSessionAndUiState(engineState)
+            }
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_SYNC_AND_PLAY -> {
+                syncFromRepository()
+                handlePlay()
+            }
+            ACTION_TOGGLE_PLAY_PAUSE -> {
+                if (engine.state.value.isPlaying) handlePause() else handlePlay()
+            }
+            ACTION_PLAY -> handlePlay()
+            ACTION_PAUSE -> handlePause()
+            ACTION_STOP -> handleStop()
+            ACTION_PREV_SENTENCE -> handleSkipRelative(-1)
+            ACTION_NEXT_SENTENCE -> handleSkipRelative(1)
+            ACTION_REWIND_15S -> engine.seekByAudioMs(-SEEK_STEP_MS)
+            ACTION_FORWARD_15S -> engine.seekByAudioMs(SEEK_STEP_MS)
+            ACTION_JUMP_SENTENCE -> {
+                syncFromRepository()
+                val idx = intent.getIntExtra(EXTRA_SENTENCE_INDEX, 0)
+                val autoPlay = intent.getBooleanExtra(EXTRA_AUTO_PLAY, true)
+                if (autoPlay && !requestAudioFocus()) return START_NOT_STICKY
+                if (autoPlay) ensureForegroundStarted()
+                engine.jumpToSentence(idx, autoPlay = autoPlay)
+            }
+            ACTION_SEEK_PERCENT -> {
+                syncFromRepository()
+                val percent = intent.getLongExtra(EXTRA_PERCENT, 0L)
+                val segments = DocumentRepository.state.value.segments
+                val targetIdx = TextProgressMapper.resolveSentenceForPercent(segments, percent)
+                val autoPlay = engine.state.value.isPlaying || requestAudioFocus()
+                if (autoPlay) ensureForegroundStarted()
+                engine.jumpToSentence(targetIdx, autoPlay = autoPlay)
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        seekDebounceJob?.cancel()
+        abandonAudioFocus()
+        engine.release()
+        runCatching {
+            mediaSession.isActive = false
+            mediaSession.release()
+        }.let { }
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun syncFromRepository() {
+        val docState = DocumentRepository.state.value
+        syncDocument(
+            docId = docState.activeDocument?.id,
+            segments = docState.segments,
+            title = docState.activeDocument?.title.orEmpty(),
+            sourceLabel = docState.activeDocument?.sourceLabel.orEmpty(),
+        )
+    }
+
+    private fun syncDocument(
+        docId: String?,
+        segments: List<SentenceSegment>,
+        title: String,
+        sourceLabel: String,
+    ) {
+        val docKey = "${docId.orEmpty()}:${segments.size}:${segments.firstOrNull()?.text.hashCode()}"
+        if (docKey == loadedDocumentKey) return
+        loadedDocumentKey = docKey
+        lastSessionStateKey = null
+        lastNotificationKey = null
+
+        engine.setDocument(segments, startIndex = 0)
+        mediaSession.setMetadata(
+            MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, title.ifBlank { "Reading Article" })
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, sourceLabel.ifBlank { "TTS Reader" })
+                .putLong(MediaMetadata.METADATA_KEY_DURATION, SCRUB_MAX_DURATION)
+                .build(),
+        )
+    }
+
+    private fun handlePlay() {
+        if (DocumentRepository.state.value.segments.isEmpty()) return
+        if (!requestAudioFocus()) return
+        ensureForegroundStarted()
+        engine.playOrResume()
+    }
+
+    private fun handlePause() {
+        wasPlayingBeforeTransientLoss = false
+        engine.pause()
+        publishSessionAndUiState(engine.state.value)
+    }
+
+    private fun handleStop() {
+        wasPlayingBeforeTransientLoss = false
+        abandonAudioFocus()
+        engine.stop()
+        lastSessionStateKey = null
+        lastNotificationKey = null
+        foregroundStarted = false
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun handleSkipRelative(delta: Int) {
+        val segments = DocumentRepository.state.value.segments
+        if (segments.isEmpty()) return
+        val next = (engine.state.value.currentSentenceIndex + delta).coerceIn(0, segments.lastIndex)
+        val shouldPlay = engine.state.value.isPlaying || requestAudioFocus()
+        if (shouldPlay) {
+            ensureForegroundStarted()
+        }
+        engine.jumpToSentence(next, autoPlay = shouldPlay)
+    }
+
+    private fun scheduleDebouncedSeek(percentPos: Long) {
+        seekDebounceJob?.cancel()
+        seekDebounceJob = serviceScope.launch {
+            delay(SEEK_DEBOUNCE_MS)
+            val segments = DocumentRepository.state.value.segments
+            if (segments.isEmpty()) return@launch
+            val targetIdx = TextProgressMapper.resolveSentenceForPercent(segments, percentPos)
+            val shouldPlay = engine.state.value.isPlaying || requestAudioFocus()
+            if (shouldPlay) {
+                ensureForegroundStarted()
+            }
+            engine.jumpToSentence(targetIdx, autoPlay = shouldPlay)
+        }
+    }
+
+    private fun publishSessionAndUiState(engineState: PlaybackEngineState) {
+        val docState = DocumentRepository.state.value
+        val doc = docState.activeDocument
+        val segments = docState.segments
+        val percent = TextProgressMapper.progressPercent(
+            segments = segments,
+            sentenceIndex = engineState.currentSentenceIndex,
+            charOffsetInSentence = engineState.currentCharOffsetInSentence,
+        )
+
+        _playbackSnapshot.value = PlaybackSnapshot(
+            documentId = doc?.id,
+            title = doc?.title.orEmpty(),
+            isPlaying = engineState.isPlaying,
+            isBuffering = engineState.isBuffering,
+            currentSentenceIndex = engineState.currentSentenceIndex,
+            currentCharOffsetInSentence = engineState.currentCharOffsetInSentence,
+            activeWordRange = engineState.activeWordRange,
+            progressPercent = percent,
+            bufferedAheadMs = engineState.bufferedAheadMs,
+            totalSentences = segments.size,
+            statusError = engineState.statusError,
+        )
+
+        val stateCode = when {
+            engineState.isBuffering -> PlaybackState.STATE_BUFFERING
+            engineState.isPlaying -> PlaybackState.STATE_PLAYING
+            segments.isNotEmpty() -> PlaybackState.STATE_PAUSED
+            else -> PlaybackState.STATE_STOPPED
+        }
+
+        val sessionKey = SessionStateKey(stateCode = stateCode, percent = percent)
+        if (sessionKey != lastSessionStateKey) {
+            lastSessionStateKey = sessionKey
+            val playbackState = PlaybackState.Builder()
+                .setActions(
+                    PlaybackState.ACTION_PLAY or
+                        PlaybackState.ACTION_PAUSE or
+                        PlaybackState.ACTION_PLAY_PAUSE or
+                        PlaybackState.ACTION_STOP or
+                        PlaybackState.ACTION_SEEK_TO or
+                        PlaybackState.ACTION_SKIP_TO_PREVIOUS or
+                        PlaybackState.ACTION_SKIP_TO_NEXT,
+                )
+                // 0..100 text-progress model with speed=0f so MediaSession never drifts in time.
+                .setState(stateCode, percent.toLong(), 0.0f)
+                .addCustomAction(
+                    PlaybackState.CustomAction.Builder(
+                        ACTION_REWIND_15S,
+                        "-15s",
+                        R.drawable.ic_replay_15,
+                    ).build(),
+                )
+                .addCustomAction(
+                    PlaybackState.CustomAction.Builder(
+                        ACTION_FORWARD_15S,
+                        "+15s",
+                        R.drawable.ic_forward_15,
+                    ).build(),
+                )
+                .build()
+
+            mediaSession.setPlaybackState(playbackState)
+        }
+
+        if (foregroundStarted) {
+            val notificationKey = NotificationKey(
+                docId = doc?.id,
+                isPlaying = engineState.isPlaying,
+                isBuffering = engineState.isBuffering,
+                sentenceIndex = engineState.currentSentenceIndex,
+                percent = percent,
+                totalSentences = segments.size,
+            )
+            if (notificationKey != lastNotificationKey) {
+                lastNotificationKey = notificationKey
+                notificationManager.notify(NOTIFICATION_ID, buildNotification(engineState, percent))
+            }
+        }
+    }
+
+    private fun ensureForegroundStarted() {
+        val engineState = engine.state.value
+        val docState = DocumentRepository.state.value
+        val percent = _playbackSnapshot.value.progressPercent
+        val notification = buildNotification(engineState, percent)
+        lastNotificationKey = NotificationKey(
+            docId = docState.activeDocument?.id,
+            isPlaying = engineState.isPlaying,
+            isBuffering = engineState.isBuffering,
+            sentenceIndex = engineState.currentSentenceIndex,
+            percent = percent,
+            totalSentences = docState.segments.size,
+        )
+        if (!foregroundStarted) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            )
+            foregroundStarted = true
+        }
+    }
+
+    private fun buildNotification(
+        engineState: PlaybackEngineState,
+        percent: Int,
+    ): Notification {
+        val docState = DocumentRepository.state.value
+        val title = docState.activeDocument?.title?.ifBlank { "TTS Reader" } ?: "TTS Reader"
+        val currentSentence = docState.segments.getOrNull(engineState.currentSentenceIndex)?.text
+            ?: "Ready to read ($percent%)"
+
+        val openIntent = PendingIntent.getActivity(
+            applicationContext,
+            11,
+            Intent(applicationContext, ReaderActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val rewindAction = Notification.Action.Builder(
+            Icon.createWithResource(applicationContext, R.drawable.ic_replay_15),
+            "-15s",
+            servicePendingIntent(ACTION_REWIND_15S, 21),
+        ).build()
+
+        val prevAction = Notification.Action.Builder(
+            Icon.createWithResource(applicationContext, R.drawable.ic_skip_previous),
+            "Previous",
+            servicePendingIntent(ACTION_PREV_SENTENCE, 22),
+        ).build()
+
+        val playPauseAction = if (engineState.isPlaying) {
+            Notification.Action.Builder(
+                Icon.createWithResource(applicationContext, R.drawable.ic_pause),
+                "Pause",
+                servicePendingIntent(ACTION_PAUSE, 23),
+            ).build()
+        } else {
+            Notification.Action.Builder(
+                Icon.createWithResource(applicationContext, R.drawable.ic_play),
+                "Play",
+                servicePendingIntent(ACTION_PLAY, 24),
+            ).build()
+        }
+
+        val nextAction = Notification.Action.Builder(
+            Icon.createWithResource(applicationContext, R.drawable.ic_skip_next),
+            "Next",
+            servicePendingIntent(ACTION_NEXT_SENTENCE, 25),
+        ).build()
+
+        val forwardAction = Notification.Action.Builder(
+            Icon.createWithResource(applicationContext, R.drawable.ic_forward_15),
+            "+15s",
+            servicePendingIntent(ACTION_FORWARD_15S, 26),
+        ).build()
+
+        return Notification.Builder(applicationContext, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_article)
+            .setContentTitle(title)
+            .setContentText(currentSentence)
+            .setSubText("$percent% • ${engineState.currentSentenceIndex + 1}/${docState.segments.size.coerceAtLeast(1)}")
+            .setContentIntent(openIntent)
+            .setOngoing(engineState.isPlaying)
+            .setOnlyAlertOnce(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .addAction(rewindAction)
+            .addAction(prevAction)
+            .addAction(playPauseAction)
+            .addAction(nextAction)
+            .addAction(forwardAction)
+            .setStyle(
+                Notification.MediaStyle()
+                    .setMediaSession(mediaSession.sessionToken)
+                    .setShowActionsInCompactView(1, 2, 3),
+            )
+            .build()
+    }
+
+    private fun servicePendingIntent(action: String, requestCode: Int): PendingIntent {
+        val intent = Intent(applicationContext, ReaderPlaybackService::class.java).apply {
+            this.action = action
+        }
+        return PendingIntent.getService(
+            applicationContext,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    private fun ensureNotificationChannel() {
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.playback_channel_name),
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = getString(R.string.playback_channel_description)
+            setShowBadge(false)
+        }
+        notificationManager.createNotificationChannel(channel)
+    }
+
+    private fun requestAudioFocus(): Boolean {
+        if (hasAudioFocus) return true
+        val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+            )
+            .setOnAudioFocusChangeListener(focusChangeListener)
+            .build()
+            .also { focusRequest = it }
+
+        val granted = audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        hasAudioFocus = granted
+        return granted
+    }
+
+    private fun abandonAudioFocus() {
+        focusRequest?.let { req ->
+            runCatching { audioManager.abandonAudioFocusRequest(req) }.let { }
+        }
+        hasAudioFocus = false
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "tts_reader_playback"
+        private const val NOTIFICATION_ID = 401
+        private const val SCRUB_MAX_DURATION = 100L
+        private const val SEEK_STEP_MS = 15_000L
+        private const val SEEK_DEBOUNCE_MS = 500L
+
+        const val ACTION_SYNC_AND_PLAY = "io.github.chenye.ttsreader.action.SYNC_AND_PLAY"
+        const val ACTION_TOGGLE_PLAY_PAUSE = "io.github.chenye.ttsreader.action.TOGGLE_PLAY_PAUSE"
+        const val ACTION_PLAY = "io.github.chenye.ttsreader.action.PLAY"
+        const val ACTION_PAUSE = "io.github.chenye.ttsreader.action.PAUSE"
+        const val ACTION_STOP = "io.github.chenye.ttsreader.action.STOP"
+        const val ACTION_PREV_SENTENCE = "io.github.chenye.ttsreader.action.PREV_SENTENCE"
+        const val ACTION_NEXT_SENTENCE = "io.github.chenye.ttsreader.action.NEXT_SENTENCE"
+        const val ACTION_REWIND_15S = "io.github.chenye.ttsreader.action.REWIND_15S"
+        const val ACTION_FORWARD_15S = "io.github.chenye.ttsreader.action.FORWARD_15S"
+        const val ACTION_JUMP_SENTENCE = "io.github.chenye.ttsreader.action.JUMP_SENTENCE"
+        const val ACTION_SEEK_PERCENT = "io.github.chenye.ttsreader.action.SEEK_PERCENT"
+
+        const val EXTRA_SENTENCE_INDEX = "extra_sentence_index"
+        const val EXTRA_AUTO_PLAY = "extra_auto_play"
+        const val EXTRA_PERCENT = "extra_percent"
+
+        private val _playbackSnapshot = MutableStateFlow(PlaybackSnapshot())
+        val playbackSnapshot: StateFlow<PlaybackSnapshot> = _playbackSnapshot.asStateFlow()
+
+        fun dispatchAction(context: Context, action: String, block: (Intent.() -> Unit)? = null) {
+            val intent = Intent(context.applicationContext, ReaderPlaybackService::class.java).apply {
+                this.action = action
+                block?.invoke(this)
+            }
+            if (action == ACTION_SYNC_AND_PLAY || action == ACTION_PLAY || action == ACTION_JUMP_SENTENCE) {
+                context.applicationContext.startForegroundService(intent)
+            } else {
+                context.applicationContext.startService(intent)
+            }
+        }
+    }
+}
