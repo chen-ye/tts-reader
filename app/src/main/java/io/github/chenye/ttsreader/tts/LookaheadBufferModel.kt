@@ -62,7 +62,7 @@ class SentenceAudioBuffer(
                     break
                 }
             }
-            return chosen ?: markers.first()
+            return chosen
         }
 
         fun activeWordAtFrame(frame: Int, markers: List<WordMarker>): IntRange? {
@@ -81,6 +81,7 @@ class LookaheadBufferModel(
     val lowWatermarkMs: Long = LOW_WATERMARK_MS,
     val highWatermarkMs: Long = HIGH_WATERMARK_MS,
     val retainedWindowMs: Long = RETAINED_WINDOW_MS,
+    val maxRetainedBytes: Long = MAX_RETAINED_BYTES,
 ) {
     private val buffers = linkedMapOf<Int, SentenceAudioBuffer>()
     private val inFlightIndices = mutableSetOf<Int>()
@@ -187,14 +188,24 @@ class LookaheadBufferModel(
     }
 
     @Synchronized
+    fun totalBufferedBytes(): Long = buffers.values.sumOf { it.pcmData.size.toLong() }
+
+    @Synchronized
     fun pruneOutsideRetainedWindow(currentSentenceIndex: Int) {
+        val currentAndForwardBytes = buffers.entries
+            .filter { it.key >= currentSentenceIndex }
+            .sumOf { it.value.pcmData.size.toLong() }
         var retainedMs = 0L
+        var retainedBytes = currentAndForwardBytes
         val keepFrom = run {
             var idx = currentSentenceIndex - 1
             var earliest = currentSentenceIndex
             while (idx >= 0) {
                 val buf = buffers[idx] ?: break
+                val bufBytes = buf.pcmData.size.toLong()
+                if (retainedBytes + bufBytes > maxRetainedBytes) break
                 retainedMs += buf.durationMs
+                retainedBytes += bufBytes
                 earliest = idx
                 if (retainedMs >= retainedWindowMs) break
                 idx--
@@ -215,11 +226,37 @@ class LookaheadBufferModel(
         if (totalSentences <= 0) return AudioSeekTarget(0, 0)
         val clampedCurrent = currentSentenceIndex.coerceIn(0, totalSentences - 1)
         val currentBuf = buffers[clampedCurrent]
-            ?: return if (deltaMs < 0L) {
-                AudioSeekTarget((clampedCurrent - 1).coerceAtLeast(0), 0)
-            } else {
-                AudioSeekTarget((clampedCurrent + 1).coerceAtMost(totalSentences - 1), 0)
+        if (currentBuf == null) {
+            if (deltaMs >= 0L) {
+                return AudioSeekTarget((clampedCurrent + 1).coerceAtMost(totalSentences - 1), 0)
             }
+            if (clampedCurrent <= 0) return AudioSeekTarget(0, 0)
+            var remainingBackMs = -deltaMs
+            var idx = clampedCurrent - 1
+            while (idx >= 0) {
+                val prevBuf = buffers[idx]
+                if (prevBuf == null) {
+                    return if (idx == clampedCurrent - 1) {
+                        AudioSeekTarget((clampedCurrent - 1).coerceAtLeast(0), 0)
+                    } else {
+                        AudioSeekTarget(idx + 1, 0)
+                    }
+                }
+                if (prevBuf.durationMs >= remainingBackMs) {
+                    val targetMs = prevBuf.durationMs - remainingBackMs
+                    val targetBytes = WavAudioUtils.durationMsToAlignedBytes(
+                        durationMs = targetMs,
+                        sampleRateHz = prevBuf.sampleRateHz,
+                        audioEncoding = prevBuf.audioEncoding,
+                        channelCount = prevBuf.channelCount,
+                    ).coerceIn(0, prevBuf.pcmData.size)
+                    return AudioSeekTarget(idx, targetBytes)
+                }
+                remainingBackMs -= prevBuf.durationMs
+                idx--
+            }
+            return AudioSeekTarget(0, 0)
+        }
 
         if (deltaMs == 0L) {
             return AudioSeekTarget(clampedCurrent, currentByteOffset.coerceIn(0, currentBuf.pcmData.size))
@@ -247,7 +284,14 @@ class LookaheadBufferModel(
             remainingBackMs -= currentPlayedMs
             var idx = clampedCurrent - 1
             while (idx >= 0) {
-                val prevBuf = buffers[idx] ?: return AudioSeekTarget(idx + 1, 0)
+                val prevBuf = buffers[idx]
+                if (prevBuf == null) {
+                    return if (idx == clampedCurrent - 1 && currentByteOffset <= 0) {
+                        AudioSeekTarget((clampedCurrent - 1).coerceAtLeast(0), 0)
+                    } else {
+                        AudioSeekTarget(idx + 1, 0)
+                    }
+                }
                 if (prevBuf.durationMs >= remainingBackMs) {
                     val targetMs = prevBuf.durationMs - remainingBackMs
                     val targetBytes = WavAudioUtils.durationMsToAlignedBytes(
@@ -305,7 +349,8 @@ class LookaheadBufferModel(
     companion object {
         const val LOW_WATERMARK_MS = 15_000L
         const val HIGH_WATERMARK_MS = 45_000L
-        const val RETAINED_WINDOW_MS = 30_000L
+        const val RETAINED_WINDOW_MS = 120_000L
+        const val MAX_RETAINED_BYTES = 32L * 1024L * 1024L
     }
 }
 

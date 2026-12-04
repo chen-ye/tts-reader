@@ -1,5 +1,6 @@
 package io.github.chenye.ttsreader.ui
 
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,13 +30,18 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -68,6 +74,13 @@ private data class ParagraphAnnotated(
     val spans: List<SentenceSpan>,
 )
 
+private data class ActiveBlockLayoutInfo(
+    val lazyItemIndex: Int,
+    val annotated: ParagraphAnnotated,
+    val layout: TextLayoutResult,
+    val textTopInItemPx: Float,
+)
+
 @Composable
 fun ReaderDocumentView(
     document: ExtractedDocument?,
@@ -85,8 +98,10 @@ fun ReaderDocumentView(
     onLoadSampleArticle: () -> Unit,
     onOpenPasteDialog: () -> Unit,
     modifier: Modifier = Modifier,
+    activeCharOffsetInSentence: Int = 0,
 ) {
     val listState = rememberLazyListState()
+    val density = LocalDensity.current
 
     val allBlockItems = remember(document, segments) {
         if (document == null) {
@@ -104,7 +119,7 @@ fun ReaderDocumentView(
         if (document == null) {
             null
         } else {
-            allBlockItems.firstOrNull { item ->
+            allBlockItems.firstOrNull()?.takeIf { item ->
                 item.block.isHeading && item.block.text.equals(document.title, ignoreCase = true)
             }
         }
@@ -124,14 +139,77 @@ fun ReaderDocumentView(
         }
     }
 
-    LaunchedEffect(activeBodyIndex, activeSentenceIndex, headerTitleItem) {
-        if (activeSentenceIndex <= 0) {
+    var activeBlockLayoutInfo by remember(document?.id) { mutableStateOf<ActiveBlockLayoutInfo?>(null) }
+
+    val expectedLazyItemIndex = when {
+        headerTitleItem != null && headerTitleItem.sentences.any { it.index == activeSentenceIndex } -> 0
+        activeBodyIndex >= 0 -> activeBodyIndex + 1
+        else -> -1
+    }
+
+    val activeTargetLayout = activeBlockLayoutInfo?.takeIf { it.lazyItemIndex == expectedLazyItemIndex }
+    val activeSpan = activeTargetLayout?.annotated?.spans?.firstOrNull { it.sentenceIndex == activeSentenceIndex }
+    val activeCharOffsetInText = if (activeTargetLayout != null && activeSpan != null) {
+        val localOffset = activeWordRange?.first ?: activeCharOffsetInSentence
+        val maxOffset = (activeTargetLayout.layout.layoutInput.text.length - 1).coerceAtLeast(0)
+        (activeSpan.start + localOffset.coerceAtLeast(0)).coerceIn(0, maxOffset)
+    } else {
+        0
+    }
+    val activeLineIndex = if (activeTargetLayout != null && activeTargetLayout.layout.layoutInput.text.isNotEmpty()) {
+        activeTargetLayout.layout.getLineForOffset(activeCharOffsetInText)
+    } else {
+        -1
+    }
+
+    LaunchedEffect(document?.id, expectedLazyItemIndex, activeSentenceIndex, activeLineIndex) {
+        if (expectedLazyItemIndex < 0) return@LaunchedEffect
+
+        val layoutInfo = listState.layoutInfo
+        val itemInfo = layoutInfo.visibleItemsInfo.firstOrNull { it.index == expectedLazyItemIndex }
+
+        if (activeSentenceIndex <= 0 && expectedLazyItemIndex == 0 && itemInfo == null) {
             listState.animateScrollToItem(0)
-        } else if (headerTitleItem != null && headerTitleItem.sentences.any { it.index == activeSentenceIndex }) {
-            listState.animateScrollToItem(0)
-        } else if (activeBodyIndex >= 0) {
-            // +1 accounts for editorial header item at index 0
-            listState.animateScrollToItem((activeBodyIndex + 1).coerceAtLeast(0))
+            return@LaunchedEffect
+        }
+
+        if (itemInfo == null) {
+            listState.animateScrollToItem(expectedLazyItemIndex.coerceAtLeast(0), 0)
+            return@LaunchedEffect
+        }
+
+        val target = activeTargetLayout ?: return@LaunchedEffect
+        if (target.layout.layoutInput.text.isEmpty()) return@LaunchedEffect
+
+        val box = target.layout.getBoundingBox(activeCharOffsetInText)
+        val lineTopLocal = if (box.bottom > box.top) {
+            box.top
+        } else {
+            val line = target.layout.getLineForOffset(activeCharOffsetInText)
+            target.layout.getLineTop(line)
+        }
+        val lineBottomLocal = if (box.bottom > box.top) {
+            box.bottom
+        } else {
+            val line = target.layout.getLineForOffset(activeCharOffsetInText)
+            target.layout.getLineBottom(line)
+        }
+
+        val lineTopInViewport = itemInfo.offset.toFloat() + target.textTopInItemPx + lineTopLocal
+        val lineBottomInViewport = itemInfo.offset.toFloat() + target.textTopInItemPx + lineBottomLocal
+
+        val viewportStart = layoutInfo.viewportStartOffset.toFloat()
+        val viewportEnd = layoutInfo.viewportEndOffset.toFloat()
+        val viewportHeight = (viewportEnd - viewportStart).coerceAtLeast(1f)
+        val topThreshold = viewportStart + viewportHeight * 0.15f
+        val bottomThreshold = viewportStart + viewportHeight * 0.75f
+        val targetViewportY = viewportStart + viewportHeight * 0.30f
+
+        if (lineTopInViewport < topThreshold || lineBottomInViewport > bottomThreshold) {
+            val delta = lineTopInViewport - targetViewportY
+            if ((delta < 0f && listState.canScrollBackward) || (delta > 0f && listState.canScrollForward)) {
+                listState.animateScrollBy(delta)
+            }
         }
     }
 
@@ -161,8 +239,12 @@ fun ReaderDocumentView(
         contentPadding = PaddingValues(top = 8.dp, bottom = 28.dp),
     ) {
         item(key = "setup_and_header") {
+            var headerItemCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+            var titleTopInItemPx by remember { mutableFloatStateOf(0f) }
             Box(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onGloballyPositioned { headerItemCoords = it },
                 contentAlignment = Alignment.TopCenter,
             ) {
                 Column(
@@ -266,11 +348,12 @@ fun ReaderDocumentView(
 
                             val titleSentences = headerTitleItem?.sentences.orEmpty()
                             val isTitleActive = titleSentences.any { it.index == activeSentenceIndex }
+                            val titleActiveSentenceIndex = if (isTitleActive) activeSentenceIndex else -1
                             val titleWordRange = if (isTitleActive) activeWordRange else null
                             val titleAnnotated = remember(
                                 document.title,
                                 titleSentences,
-                                activeSentenceIndex,
+                                titleActiveSentenceIndex,
                                 titleWordRange,
                                 activeSentenceTint,
                                 activeWordBg,
@@ -284,7 +367,7 @@ fun ReaderDocumentView(
                                 } else {
                                     buildParagraphAnnotated(
                                         sentences = titleSentences,
-                                        activeSentenceIndex = activeSentenceIndex,
+                                        activeSentenceIndex = titleActiveSentenceIndex,
                                         activeWordRange = titleWordRange,
                                         sentenceTint = activeSentenceTint,
                                         wordHighlightBg = activeWordBg,
@@ -294,6 +377,19 @@ fun ReaderDocumentView(
                             }
 
                             var titleLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+                            LaunchedEffect(isTitleActive, titleAnnotated, titleLayout, titleTopInItemPx) {
+                                if (isTitleActive) {
+                                    val layout = titleLayout
+                                    if (layout != null) {
+                                        activeBlockLayoutInfo = ActiveBlockLayoutInfo(
+                                            lazyItemIndex = 0,
+                                            annotated = titleAnnotated,
+                                            layout = layout,
+                                            textTopInItemPx = titleTopInItemPx,
+                                        )
+                                    }
+                                }
+                            }
                             Text(
                                 text = titleAnnotated.text,
                                 style = MaterialTheme.typography.headlineSmall.copy(
@@ -304,6 +400,12 @@ fun ReaderDocumentView(
                                 onTextLayout = { titleLayout = it },
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .onGloballyPositioned { coords ->
+                                        val root = headerItemCoords
+                                        if (root != null && root.isAttached && coords.isAttached) {
+                                            titleTopInItemPx = root.localPositionOf(coords, Offset.Zero).y
+                                        }
+                                    }
                                     .pointerInput(titleAnnotated.spans, segments) {
                                         detectTapGestures { offset ->
                                             val layout = titleLayout
@@ -398,11 +500,12 @@ fun ReaderDocumentView(
                 key = { _, item -> "block_${item.block.id}" },
             ) { index, item ->
                 val isBlockActive = item.sentences.any { it.index == activeSentenceIndex }
+                val blockActiveSentenceIndex = if (isBlockActive) activeSentenceIndex else -1
                 val blockWordRange = if (isBlockActive) activeWordRange else null
 
                 val paragraphAnnotated = remember(
                     item,
-                    activeSentenceIndex,
+                    blockActiveSentenceIndex,
                     blockWordRange,
                     activeSentenceTint,
                     activeWordBg,
@@ -410,7 +513,7 @@ fun ReaderDocumentView(
                 ) {
                     buildParagraphAnnotated(
                         sentences = item.sentences,
-                        activeSentenceIndex = if (isBlockActive) activeSentenceIndex else -1,
+                        activeSentenceIndex = blockActiveSentenceIndex,
                         activeWordRange = blockWordRange,
                         sentenceTint = activeSentenceTint,
                         wordHighlightBg = activeWordBg,
@@ -438,6 +541,21 @@ fun ReaderDocumentView(
                     index == 0 -> 14.dp
                     item.block.isHeading -> 24.dp
                     else -> 16.dp
+                }
+                val topSpacingPx = with(density) { topSpacing.toPx() }
+
+                LaunchedEffect(isBlockActive, index, paragraphAnnotated, textLayoutResult, topSpacingPx) {
+                    if (isBlockActive) {
+                        val layout = textLayoutResult
+                        if (layout != null) {
+                            activeBlockLayoutInfo = ActiveBlockLayoutInfo(
+                                lazyItemIndex = index + 1,
+                                annotated = paragraphAnnotated,
+                                layout = layout,
+                                textTopInItemPx = topSpacingPx,
+                            )
+                        }
+                    }
                 }
 
                 Box(

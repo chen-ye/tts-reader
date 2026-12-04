@@ -18,6 +18,7 @@ import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.SystemClock
 import io.github.chenye.ttsreader.R
 import io.github.chenye.ttsreader.model.DocumentRepository
 import io.github.chenye.ttsreader.model.SentenceSegment
@@ -79,6 +80,8 @@ class ReaderPlaybackService : Service() {
     private val ipcResetNonce = AtomicLong(0L)
     private val lastForegroundNotificationKey = AtomicReference<NotificationKey?>(null)
     private val ipcChannel = Channel<PendingIpcUpdate>(Channel.CONFLATED)
+    private var lastSeenCompletionToken = 0L
+    private var lastProgressPersistElapsedMs = 0L
 
     private data class SessionStateKey(
         val stateCode: Int,
@@ -114,12 +117,14 @@ class ReaderPlaybackService : Service() {
                 hasAudioFocus = false
                 wasPlayingBeforeTransientLoss = false
                 engine.pause()
+                flushCursorNow(force = true)
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                 if (engine.state.value.isPlaying) {
                     wasPlayingBeforeTransientLoss = true
                     engine.pause()
+                    flushCursorNow(force = true)
                 }
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
@@ -135,6 +140,7 @@ class ReaderPlaybackService : Service() {
     override fun onCreate() {
         super.onCreate()
         preferences = ReaderPreferences.getInstance(applicationContext)
+        DocumentRepository.ensureHydrated(applicationContext)
         engine = TtsLookaheadEngine(applicationContext)
         audioManager = getSystemService(AudioManager::class.java)
         notificationManager = getSystemService(NotificationManager::class.java)
@@ -179,8 +185,14 @@ class ReaderPlaybackService : Service() {
 
                     override fun onCustomAction(action: String, extras: Bundle?) {
                         when (action) {
-                            ACTION_REWIND_15S -> engine.seekByAudioMs(-SEEK_STEP_MS)
-                            ACTION_FORWARD_15S -> engine.seekByAudioMs(SEEK_STEP_MS)
+                            ACTION_REWIND_15S -> {
+                                engine.seekByAudioMs(-SEEK_STEP_MS)
+                                flushCursorNow(force = true)
+                            }
+                            ACTION_FORWARD_15S -> {
+                                engine.seekByAudioMs(SEEK_STEP_MS)
+                                flushCursorNow(force = true)
+                            }
                         }
                     }
                 },
@@ -206,6 +218,7 @@ class ReaderPlaybackService : Service() {
                 syncDocument(
                     docId = docState.activeDocument?.id,
                     segments = docState.segments,
+                    restoredSentenceIndex = docState.restoredSentenceIndex,
                 )
             }
         }
@@ -222,6 +235,7 @@ class ReaderPlaybackService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        DocumentRepository.ensureHydrated(applicationContext)
         when (intent?.action) {
             ACTION_SYNC_AND_PLAY -> {
                 syncFromRepository()
@@ -235,8 +249,14 @@ class ReaderPlaybackService : Service() {
             ACTION_STOP -> handleStop()
             ACTION_PREV_SENTENCE -> handleSkipRelative(-1)
             ACTION_NEXT_SENTENCE -> handleSkipRelative(1)
-            ACTION_REWIND_15S -> engine.seekByAudioMs(-SEEK_STEP_MS)
-            ACTION_FORWARD_15S -> engine.seekByAudioMs(SEEK_STEP_MS)
+            ACTION_REWIND_15S -> {
+                engine.seekByAudioMs(-SEEK_STEP_MS)
+                flushCursorNow(force = true)
+            }
+            ACTION_FORWARD_15S -> {
+                engine.seekByAudioMs(SEEK_STEP_MS)
+                flushCursorNow(force = true)
+            }
             ACTION_JUMP_SENTENCE -> {
                 syncFromRepository()
                 val idx = intent.getIntExtra(EXTRA_SENTENCE_INDEX, 0)
@@ -244,6 +264,7 @@ class ReaderPlaybackService : Service() {
                 if (autoPlay && !requestAudioFocus()) return START_NOT_STICKY
                 if (autoPlay) ensureForegroundStarted()
                 engine.jumpToSentence(idx, autoPlay = autoPlay)
+                flushCursorNow(force = true)
             }
             ACTION_SEEK_PERCENT -> {
                 syncFromRepository()
@@ -253,6 +274,7 @@ class ReaderPlaybackService : Service() {
                 val autoPlay = engine.state.value.isPlaying || requestAudioFocus()
                 if (autoPlay) ensureForegroundStarted()
                 engine.jumpToSentence(targetIdx, autoPlay = autoPlay)
+                flushCursorNow(force = true)
             }
         }
         return START_NOT_STICKY
@@ -267,6 +289,14 @@ class ReaderPlaybackService : Service() {
         lastForegroundNotificationKey.set(null)
         ipcChannel.close()
         seekDebounceJob?.cancel()
+        val finalDocId = loadedDocumentId ?: DocumentRepository.state.value.activeDocument?.id
+        val finalSentenceIndex = engine.state.value.currentSentenceIndex
+        DocumentRepository.flushPlaybackCursor(
+            context = applicationContext,
+            documentId = finalDocId,
+            sentenceIndex = finalSentenceIndex,
+            force = true,
+        )
         abandonAudioFocus()
         engine.release()
         runCatching { notificationManager.cancel(NOTIFICATION_ID) }.let { }
@@ -283,12 +313,14 @@ class ReaderPlaybackService : Service() {
         syncDocument(
             docId = docState.activeDocument?.id,
             segments = docState.segments,
+            restoredSentenceIndex = docState.restoredSentenceIndex,
         )
     }
 
     private fun syncDocument(
         docId: String?,
         segments: List<SentenceSegment>,
+        restoredSentenceIndex: Int = 0,
     ) {
         val segmentSignature = segments.fold(0) { acc, seg ->
             31 * acc + (31 * seg.blockId + seg.text.hashCode())
@@ -303,7 +335,7 @@ class ReaderPlaybackService : Service() {
             engine.updateDocumentSegmentsPreservingPlayback(segments)
         } else {
             ipcResetNonce.incrementAndGet()
-            engine.setDocument(segments, startIndex = 0)
+            engine.setDocument(segments, startIndex = restoredSentenceIndex)
         }
         publishSessionAndUiState(engine.state.value)
     }
@@ -319,6 +351,7 @@ class ReaderPlaybackService : Service() {
         wasPlayingBeforeTransientLoss = false
         engine.pause()
         publishSessionAndUiState(engine.state.value)
+        flushCursorNow(force = true)
     }
 
     private fun handleStop() {
@@ -329,6 +362,7 @@ class ReaderPlaybackService : Service() {
         lastForegroundNotificationKey.set(null)
         ipcResetNonce.incrementAndGet()
         engine.stop()
+        flushCursorNow(force = true)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -342,6 +376,7 @@ class ReaderPlaybackService : Service() {
             ensureForegroundStarted()
         }
         engine.jumpToSentence(next, autoPlay = shouldPlay)
+        flushCursorNow(force = true)
     }
 
     private fun scheduleDebouncedSeek(percentPos: Long) {
@@ -356,7 +391,20 @@ class ReaderPlaybackService : Service() {
                 ensureForegroundStarted()
             }
             engine.jumpToSentence(targetIdx, autoPlay = shouldPlay)
+            flushCursorNow(force = true)
         }
+    }
+
+    private fun flushCursorNow(force: Boolean) {
+        val docId = loadedDocumentId ?: DocumentRepository.state.value.activeDocument?.id
+        val sentenceIdx = engine.state.value.currentSentenceIndex
+        lastProgressPersistElapsedMs = SystemClock.elapsedRealtime()
+        DocumentRepository.flushPlaybackCursor(
+            context = applicationContext,
+            documentId = docId,
+            sentenceIndex = sentenceIdx,
+            force = force,
+        )
     }
 
     private fun publishSessionAndUiState(engineState: PlaybackEngineState) {
@@ -368,6 +416,29 @@ class ReaderPlaybackService : Service() {
             sentenceIndex = engineState.currentSentenceIndex,
             charOffsetInSentence = engineState.currentCharOffsetInSentence,
         )
+
+        DocumentRepository.updatePlaybackCursor(doc?.id, engineState.currentSentenceIndex)
+        if (engineState.completionToken != lastSeenCompletionToken) {
+            lastSeenCompletionToken = engineState.completionToken
+            lastProgressPersistElapsedMs = SystemClock.elapsedRealtime()
+            DocumentRepository.flushPlaybackCursor(
+                context = applicationContext,
+                documentId = doc?.id,
+                sentenceIndex = engineState.currentSentenceIndex,
+                force = true,
+            )
+        } else if (engineState.isPlaying) {
+            val nowMs = SystemClock.elapsedRealtime()
+            if (nowMs - lastProgressPersistElapsedMs >= PROGRESS_PERSIST_INTERVAL_MS) {
+                lastProgressPersistElapsedMs = nowMs
+                DocumentRepository.flushPlaybackCursor(
+                    context = applicationContext,
+                    documentId = doc?.id,
+                    sentenceIndex = engineState.currentSentenceIndex,
+                    force = false,
+                )
+            }
+        }
 
         _playbackSnapshot.value = PlaybackSnapshot(
             documentId = doc?.id,
@@ -690,6 +761,7 @@ class ReaderPlaybackService : Service() {
         private const val SCRUB_MAX_DURATION = 100L
         private const val SEEK_STEP_MS = 15_000L
         private const val SEEK_DEBOUNCE_MS = 500L
+        private const val PROGRESS_PERSIST_INTERVAL_MS = 3_000L
 
         const val ACTION_SYNC_AND_PLAY = "io.github.chenye.ttsreader.action.SYNC_AND_PLAY"
         const val ACTION_TOGGLE_PLAY_PAUSE = "io.github.chenye.ttsreader.action.TOGGLE_PLAY_PAUSE"

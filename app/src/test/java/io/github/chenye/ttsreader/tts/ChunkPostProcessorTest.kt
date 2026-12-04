@@ -333,4 +333,108 @@ class ChunkPostProcessorTest {
         val rightRms = sqrt(rightSumSq / outFrames.toDouble())
         assertTrue("Expected left RMS ($leftRms) >> right RMS ($rightRms)", leftRms > rightRms * 5.0)
     }
+
+    @Test
+    fun streamingSessionHoldsBackAndTrimsTrailingSilenceOnFinishWhilePreservingMidChunkPause() {
+        val sr = 24_000
+        val leadSilenceFrames = 1_200 // 50 ms
+        val active1Frames = 4_800     // 200 ms
+        val midPauseFrames = 2_400    // 100 ms mid-chunk pause
+        val active2Frames = 4_800     // 200 ms
+        val trailSilenceFrames = 16_320 // 680 ms trailing dead air
+
+        val totalFrames = leadSilenceFrames + active1Frames + midPauseFrames + active2Frames + trailSilenceFrames
+        val samples = ShortArray(totalFrames)
+        for (i in 0 until active1Frames) {
+            samples[leadSilenceFrames + i] = (0.15 * 32_767.0 * sin(2.0 * PI * 440.0 * i / sr)).roundToInt().toShort()
+        }
+        val active2Start = leadSilenceFrames + active1Frames + midPauseFrames
+        for (i in 0 until active2Frames) {
+            samples[active2Start + i] = (0.15 * 32_767.0 * sin(2.0 * PI * 440.0 * i / sr)).roundToInt().toShort()
+        }
+        val pcm = ChunkPostProcessor.shortsToBytesLe(samples)
+
+        val session = ChunkPostProcessor().createStreamingSession(sr, channelCount = 1)
+        val emitted = ArrayList<Byte>()
+        // Feed in 200 ms slices
+        val sliceBytes = (sr / 5) * 2
+        var offset = 0
+        while (offset < pcm.size) {
+            val len = minOf(sliceBytes, pcm.size - offset)
+            val chunkOut = session.processIncomingPcm(pcm.copyOfRange(offset, offset + len))
+            for (b in chunkOut) emitted += b
+            offset += len
+        }
+        // Trailing 680 ms dead air must NOT have been emitted yet!
+        val preFinishFrames = emitted.size / 2
+        val maxActiveAndMidFrames = (sr * 18 / 1000) + active1Frames + midPauseFrames + active2Frames
+        assertTrue(
+            "Expected trailing silence to be held back, preFinishFrames=$preFinishFrames max=$maxActiveAndMidFrames",
+            preFinishFrames <= maxActiveAndMidFrames,
+        )
+
+        val finishBytes = session.finish()
+        assertTrue(finishBytes.isNotEmpty())
+        val finishShorts = ChunkPostProcessor.bytesToShortsLe(finishBytes)
+        // Final sample after 7 ms Hann fade-out must be exact zero
+        assertEquals(0.toShort(), finishShorts.last())
+
+        for (b in finishBytes) emitted += b
+        val totalOutFrames = emitted.size / 2
+        val expectedDecayTail = (sr * 25) / 1000
+        // Total output should include pre-roll + active1 + midPause + active2 + ~25ms decay tail (trimmed ~655ms trailing silence!)
+        assertTrue(
+            "Expected >= 600ms of trailing silence trimmed, trimmedTrailingFrames=${session.trimmedTrailingFrames}",
+            session.trimmedTrailingFrames >= (sr * 600) / 1000,
+        )
+        assertTrue(
+            "Expected totalOutFrames ($totalOutFrames) <= maxActiveAndMidFrames + decayTail (${maxActiveAndMidFrames + expectedDecayTail})",
+            totalOutFrames <= maxActiveAndMidFrames + expectedDecayTail,
+        )
+        assertTrue(session.speechDetected)
+        assertEquals(leadSilenceFrames, session.firstActiveFrame)
+    }
+
+    @Test
+    fun primitiveStreamingSessionMatchesOfflineWindowAlignmentAcrossNonAlignedSlicesAndWrapAround() {
+        val sr = 24_000
+        // 300 ms leading silence (7,200 frames, exceeding preRoll+window so multiple aligned drops occur),
+        // 400 ms active tone (9,600 frames), 100 ms trailing silence (2,400 frames)
+        val leadFrames = 7_200
+        val activeFrames = 9_600
+        val trailFrames = 2_400
+        val samples = ShortArray(leadFrames + activeFrames + trailFrames)
+        for (i in 0 until activeFrames) {
+            samples[leadFrames + i] = (0.15 * 32_767.0 * sin(2.0 * PI * 440.0 * i / sr)).roundToInt().toShort()
+        }
+        val pcm = ChunkPostProcessor.shortsToBytesLe(samples)
+
+        val singleShotSession = ChunkPostProcessor().createStreamingSession(sr, channelCount = 1)
+        val singleOut = singleShotSession.processIncomingPcm(pcm) + singleShotSession.finish()
+
+        val smallSliceSession = ChunkPostProcessor().createStreamingSession(sr, channelCount = 1)
+        // Deliberately feed non-10ms-aligned slices (120 frames = 5 ms = 240 bytes, and 168 frames = 7 ms = 336 bytes)
+        val sliceSizes = intArrayOf(240, 336, 19, 101, 240)
+        val chunkedOutList = ArrayList<Byte>(pcm.size)
+        var offset = 0
+        var idx = 0
+        while (offset < pcm.size) {
+            val len = minOf(sliceSizes[idx % sliceSizes.size], pcm.size - offset)
+            val out = smallSliceSession.processIncomingPcm(pcm.copyOfRange(offset, offset + len))
+            for (b in out) chunkedOutList += b
+            offset += len
+            idx++
+        }
+        for (b in smallSliceSession.finish()) chunkedOutList += b
+        val chunkedOut = chunkedOutList.toByteArray()
+
+        assertEquals(leadFrames, singleShotSession.firstActiveFrame)
+        assertEquals(leadFrames, smallSliceSession.firstActiveFrame)
+        assertEquals(singleShotSession.trimmedLeadingFrames, smallSliceSession.trimmedLeadingFrames)
+        assertEquals(singleShotSession.trimmedTrailingFrames, smallSliceSession.trimmedTrailingFrames)
+        assertEquals(singleOut.size, chunkedOut.size)
+        for (i in singleOut.indices) {
+            assertEquals("Mismatch at byte $i", singleOut[i], chunkedOut[i])
+        }
+    }
 }

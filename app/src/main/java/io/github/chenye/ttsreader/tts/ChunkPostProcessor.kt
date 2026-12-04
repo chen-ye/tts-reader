@@ -296,20 +296,36 @@ class ChunkPostProcessor {
     ) {
         private val analysisWindowFrames = ((sampleRateHz * EDGE_ANALYSIS_WINDOW_MS) / 1000).coerceAtLeast(1)
         private val preRollFrames = (sampleRateHz * PRE_ROLL_MS) / 1000
-        private val fadeInFrames = ((sampleRateHz * HANN_FADE_MS) / 1000).coerceAtLeast(1)
+        private val decayTailFrames = (sampleRateHz * DECAY_TAIL_MS) / 1000
+        private val fadeFrames = ((sampleRateHz * HANN_FADE_MS) / 1000).coerceAtLeast(1)
 
         private val hpfPrevX = DoubleArray(channelCount) { i -> initialPrevX.getOrElse(i) { 0.0 } }
         private val hpfPrevY = DoubleArray(channelCount) { i -> initialPrevY.getOrElse(i) { 0.0 } }
 
-        private var speechDetected = false
         private var emittedFadeFrames = 0
-        private val pendingLeadingShorts = ArrayList<Short>()
+        private val pendingBuffer = ShortRingBuffer(maxOf(4096, (sampleRateHz * channelCount) / 4))
+        private var droppedLeadingFrames = 0
+        private var analyzedFramesInPending = 0
+        private var lastActiveFrameInPending = 0
+
         private val bytesPerFrame = channelCount * 2
         private var carryBytes = ByteArray(bytesPerFrame)
         private var carryLen = 0
 
         @Volatile
+        var speechDetected: Boolean = false
+            private set
+
+        @Volatile
+        var firstActiveFrame: Int = 0
+            private set
+
+        @Volatile
         var trimmedLeadingFrames: Int = 0
+            private set
+
+        @Volatile
+        var trimmedTrailingFrames: Int = 0
             private set
 
         fun processIncomingPcm(pcmChunk: ByteArray): ByteArray {
@@ -331,77 +347,230 @@ class ChunkPostProcessor {
             }
             if (usableBytes == 0) return ByteArray(0)
 
-            val incomingShorts = bytesToShortsLe(combined, usableBytes)
-            val incomingFrames = incomingShorts.size / channelCount
+            val incomingFrames = usableBytes / bytesPerFrame
             if (incomingFrames <= 0) return ByteArray(0)
 
-            if (speechDetected) {
-                return shortsToBytesLe(applyDspAndFadeIn(incomingShorts, incomingFrames))
-            }
+            pendingBuffer.appendBytesLe(combined, usableBytes)
 
-            for (s in incomingShorts) {
-                pendingLeadingShorts += s
-            }
-
-            val pendingFrames = pendingLeadingShorts.size / channelCount
-            var checkFrame = 0
-            var firstActiveOffset = -1
-            while (checkFrame + analysisWindowFrames <= pendingFrames) {
-                val endFrame = checkFrame + analysisWindowFrames
-                var sumSq = 0.0
-                val sStart = checkFrame * channelCount
-                val sEnd = endFrame * channelCount
-                for (i in sStart until sEnd) {
-                    val v = pendingLeadingShorts[i].toDouble() / SHORT_FULL_SCALE
-                    sumSq += v * v
+            if (!speechDetected) {
+                val pendingFrames = pendingBuffer.size / channelCount
+                var checkFrame = 0
+                var firstActiveOffset = -1
+                while (checkFrame + analysisWindowFrames <= pendingFrames) {
+                    val endFrame = checkFrame + analysisWindowFrames
+                    if (pendingWindowRms(checkFrame, endFrame) > EDGE_SILENCE_RMS_THRESHOLD) {
+                        firstActiveOffset = checkFrame
+                        break
+                    }
+                    checkFrame = endFrame
                 }
-                val rms = sqrt(sumSq / (sEnd - sStart).toDouble())
-                if (rms > EDGE_SILENCE_RMS_THRESHOLD) {
-                    firstActiveOffset = checkFrame
-                    break
+
+                if (firstActiveOffset < 0) {
+                    val maxKeepFrames = preRollFrames + analysisWindowFrames
+                    if (pendingFrames > maxKeepFrames) {
+                        val rawDropFrames = pendingFrames - maxKeepFrames
+                        val dropFrames = (rawDropFrames / analysisWindowFrames) * analysisWindowFrames
+                        if (dropFrames > 0) {
+                            pendingBuffer.consumeFront(dropFrames * channelCount)
+                            droppedLeadingFrames += dropFrames
+                            trimmedLeadingFrames = droppedLeadingFrames
+                        }
+                    }
+                    return ByteArray(0)
                 }
-                checkFrame = endFrame
+
+                firstActiveFrame = droppedLeadingFrames + firstActiveOffset
+                val keepFromFrame = (firstActiveOffset - preRollFrames).coerceAtLeast(0)
+                trimmedLeadingFrames = droppedLeadingFrames + keepFromFrame
+                if (keepFromFrame > 0) {
+                    pendingBuffer.consumeFront(keepFromFrame * channelCount)
+                }
+                val shiftedOnsetEnd = (firstActiveOffset - keepFromFrame) + analysisWindowFrames
+                analyzedFramesInPending = shiftedOnsetEnd
+                lastActiveFrameInPending = shiftedOnsetEnd
+                speechDetected = true
             }
 
-            if (firstActiveOffset < 0) {
-                // Retain up to preRollFrames + 1 analysis window while waiting for onset
-                val maxKeepFrames = preRollFrames + analysisWindowFrames
-                if (pendingFrames > maxKeepFrames) {
-                    val dropFrames = pendingFrames - maxKeepFrames
-                    val dropSamples = dropFrames * channelCount
-                    pendingLeadingShorts.subList(0, dropSamples).clear()
-                    trimmedLeadingFrames += dropFrames
+            val pendingFrames = pendingBuffer.size / channelCount
+            while (analyzedFramesInPending + analysisWindowFrames <= pendingFrames) {
+                val endFrame = analyzedFramesInPending + analysisWindowFrames
+                if (pendingWindowRms(analyzedFramesInPending, endFrame) > EDGE_SILENCE_RMS_THRESHOLD) {
+                    lastActiveFrameInPending = endFrame
                 }
-                return ByteArray(0)
+                analyzedFramesInPending = endFrame
             }
 
-            speechDetected = true
-            val keepFromFrame = (firstActiveOffset - preRollFrames).coerceAtLeast(0)
-            trimmedLeadingFrames += keepFromFrame
-            val startSample = keepFromFrame * channelCount
-            val emitCount = pendingLeadingShorts.size - startSample
-            val emitShorts = ShortArray(emitCount) { idx -> pendingLeadingShorts[startSample + idx] }
-            pendingLeadingShorts.clear()
-            return shortsToBytesLe(applyDspAndFadeIn(emitShorts, emitShorts.size / channelCount))
+            val safeEmitFrames = (lastActiveFrameInPending - fadeFrames).coerceAtLeast(0)
+            if (safeEmitFrames <= 0) return ByteArray(0)
+
+            val emitSamples = safeEmitFrames * channelCount
+            val emitShorts = pendingBuffer.copyFront(emitSamples)
+            pendingBuffer.consumeFront(emitSamples)
+            analyzedFramesInPending = (analyzedFramesInPending - safeEmitFrames).coerceAtLeast(0)
+            lastActiveFrameInPending = (lastActiveFrameInPending - safeEmitFrames).coerceAtLeast(0)
+            return shortsToBytesLe(applyDsp(emitShorts, safeEmitFrames, applyFadeOut = false))
         }
 
-        private fun applyDspAndFadeIn(input: ShortArray, frames: Int): ShortArray {
+        fun finish(): ByteArray {
+            carryLen = 0
+            if (!speechDetected) {
+                val droppedAll = pendingBuffer.size / channelCount
+                trimmedLeadingFrames += droppedAll
+                pendingBuffer.clear()
+                return ByteArray(0)
+            }
+            val pendingFrames = pendingBuffer.size / channelCount
+            if (pendingFrames <= 0) {
+                pendingBuffer.clear()
+                return ByteArray(0)
+            }
+            if (analyzedFramesInPending < pendingFrames) {
+                if (pendingWindowRms(analyzedFramesInPending, pendingFrames) > EDGE_SILENCE_RMS_THRESHOLD) {
+                    lastActiveFrameInPending = pendingFrames
+                }
+                analyzedFramesInPending = pendingFrames
+            }
+            val keepFrames = minOf(lastActiveFrameInPending + decayTailFrames, pendingFrames).coerceAtLeast(0)
+            trimmedTrailingFrames += (pendingFrames - keepFrames).coerceAtLeast(0)
+            if (keepFrames <= 0) {
+                pendingBuffer.clear()
+                return ByteArray(0)
+            }
+            val outShorts = pendingBuffer.copyFront(keepFrames * channelCount)
+            pendingBuffer.clear()
+            analyzedFramesInPending = 0
+            lastActiveFrameInPending = 0
+            return shortsToBytesLe(applyDsp(outShorts, keepFrames, applyFadeOut = true))
+        }
+
+        private fun pendingWindowRms(startFrame: Int, endFrame: Int): Double {
+            val sStart = startFrame * channelCount
+            val sEnd = minOf(endFrame * channelCount, pendingBuffer.size)
+            val count = sEnd - sStart
+            if (count <= 0) return 0.0
+            var sumSq = 0.0
+            for (i in sStart until sEnd) {
+                val v = pendingBuffer[i].toDouble() / SHORT_FULL_SCALE
+                sumSq += v * v
+            }
+            return sqrt(sumSq / count.toDouble())
+        }
+
+        private class ShortRingBuffer(initialCapacity: Int) {
+            private var data = ShortArray(initialCapacity.coerceAtLeast(256))
+            private var head = 0
+            var size: Int = 0
+                private set
+
+            fun appendBytesLe(bytes: ByteArray, usableBytes: Int) {
+                val addSamples = usableBytes / 2
+                if (addSamples <= 0) return
+                ensureCapacity(size + addSamples)
+                val cap = data.size
+                var writeIdx = head + size
+                if (writeIdx >= cap) writeIdx -= cap
+                var b = 0
+                while (b < usableBytes) {
+                    val lo = bytes[b].toInt() and 0xFF
+                    val hi = bytes[b + 1].toInt() shl 8
+                    data[writeIdx] = (lo or hi).toShort()
+                    writeIdx++
+                    if (writeIdx == cap) writeIdx = 0
+                    b += 2
+                }
+                size += addSamples
+            }
+
+            operator fun get(index: Int): Short {
+                val idx = head + index
+                val cap = data.size
+                return data[if (idx >= cap) idx - cap else idx]
+            }
+
+            fun consumeFront(sampleCount: Int) {
+                val n = minOf(sampleCount, size)
+                if (n <= 0) return
+                if (n == size) {
+                    head = 0
+                    size = 0
+                    return
+                }
+                val newHead = head + n
+                val cap = data.size
+                head = if (newHead >= cap) newHead - cap else newHead
+                size -= n
+            }
+
+            fun copyFront(sampleCount: Int): ShortArray {
+                val n = minOf(sampleCount, size).coerceAtLeast(0)
+                val out = ShortArray(n)
+                if (n == 0) return out
+                val cap = data.size
+                val firstPart = minOf(n, cap - head)
+                System.arraycopy(data, head, out, 0, firstPart)
+                val secondPart = n - firstPart
+                if (secondPart > 0) {
+                    System.arraycopy(data, 0, out, firstPart, secondPart)
+                }
+                return out
+            }
+
+            fun clear() {
+                head = 0
+                size = 0
+            }
+
+            private fun ensureCapacity(needed: Int) {
+                if (needed <= data.size) return
+                val newCap = maxOf(data.size * 2, needed)
+                val newData = ShortArray(newCap)
+                if (size > 0) {
+                    val cap = data.size
+                    val firstPart = minOf(size, cap - head)
+                    System.arraycopy(data, head, newData, 0, firstPart)
+                    val secondPart = size - firstPart
+                    if (secondPart > 0) {
+                        System.arraycopy(data, 0, newData, firstPart, secondPart)
+                    }
+                }
+                data = newData
+                head = 0
+            }
+        }
+
+        private fun applyDsp(input: ShortArray, frames: Int, applyFadeOut: Boolean): ShortArray {
             val out = ShortArray(frames * channelCount)
+            val effectiveFadeOut = if (applyFadeOut) minOf(fadeFrames, frames) else 0
             for (f in 0 until frames) {
-                val fadeWeight = if (emittedFadeFrames < fadeInFrames) {
-                    val w = 0.5 * (1.0 - cos(PI * emittedFadeFrames.toDouble() / fadeInFrames.toDouble()))
+                val fadeInWeight = if (emittedFadeFrames < fadeFrames) {
+                    val w = 0.5 * (1.0 - cos(PI * emittedFadeFrames.toDouble() / fadeFrames.toDouble()))
                     emittedFadeFrames++
                     w
                 } else {
                     1.0
                 }
+                val fadeOutWeight = if (applyFadeOut) {
+                    if (frames == 1 && emittedFadeFrames <= 1) {
+                        0.0
+                    } else {
+                        val distFromEnd = frames - 1 - f
+                        if (distFromEnd < effectiveFadeOut && effectiveFadeOut > 0) {
+                            0.5 * (1.0 - cos(PI * distFromEnd.toDouble() / effectiveFadeOut.toDouble()))
+                        } else {
+                            1.0
+                        }
+                    }
+                } else {
+                    1.0
+                }
+                val weight = fadeInWeight * fadeOutWeight
                 val base = f * channelCount
                 for (c in 0 until channelCount) {
                     val x = input[base + c].toDouble() / SHORT_FULL_SCALE
                     val y = x - hpfPrevX[c] + DC_HPF_POLE * hpfPrevY[c]
                     hpfPrevX[c] = x
                     hpfPrevY[c] = y
-                    val processed = softClip(y * initialGain) * fadeWeight
+                    val processed = softClip(y * initialGain) * weight
                     out[base + c] = (processed * 32_767.0)
                         .roundToInt()
                         .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())

@@ -58,6 +58,7 @@ class ReaderAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        DocumentRepository.ensureHydrated(applicationContext)
         instanceRef = WeakReference(this)
         _isRunning.value = true
         requestTileRefresh()

@@ -174,5 +174,11 @@ class SynthChunkPackerTest {
         )
         assertTrue(jumpOffset > 0 && jumpOffset < 2000)
         assertFalse(jumpOffset % 2 != 0)
+
+        // Before first marker frame: MUST return activeWordRange = null (never pre-highlight first word!)
+        val beforeOnset = multiChunk.resolvePlaybackPosition(markers, frame = 0, totalFrames = 1000)
+        assertEquals(1, beforeOnset.segmentIndex)
+        assertEquals(0, beforeOnset.charOffsetInSentence)
+        assertNull(beforeOnset.activeWordRange)
     }
 }

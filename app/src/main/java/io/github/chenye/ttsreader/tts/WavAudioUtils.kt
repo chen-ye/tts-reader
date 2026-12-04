@@ -107,6 +107,7 @@ object WavAudioUtils {
         start: Int,
         end: Int,
         frame: Int,
+        preferredOrder: RangeStartOrder? = null,
     ): WordMarker? {
         if (textLength <= 0) return null
         // Standard UtteranceProgressListener contract: (start, end, frame).
@@ -126,23 +127,21 @@ object WavAudioUtils {
                 charStart = start,
                 charEnd = end,
             )
-            standardValid && swappedValid -> {
-                val standardWordLen = end - start
-                val swappedWordLen = frame - end
-                val clearlyStandardByLen = swappedWordLen > MAX_PLAUSIBLE_SWAPPED_WORD_LEN &&
-                    standardWordLen <= MAX_PLAUSIBLE_SWAPPED_WORD_LEN
-                val clearlyStandardByRatio = swappedWordLen > standardWordLen * 8 && frame > 200
-                if (clearlyStandardByLen || clearlyStandardByRatio) {
-                    WordMarker(frame = frame, charStart = start, charEnd = end)
-                } else {
-                    WordMarker(frame = start, charStart = end, charEnd = frame)
-                }
+            standardValid && swappedValid -> when (preferredOrder) {
+                RangeStartOrder.AOSP_SWAPPED -> WordMarker(
+                    frame = start,
+                    charStart = end,
+                    charEnd = frame,
+                )
+                RangeStartOrder.STANDARD, null -> WordMarker(
+                    frame = frame,
+                    charStart = start,
+                    charEnd = end,
+                )
             }
             else -> null
         }
     }
-
-    private const val MAX_PLAUSIBLE_SWAPPED_WORD_LEN = 32
 
     fun nextMarkerPollDelayMs(
         markers: List<WordMarker>,

@@ -1,6 +1,9 @@
 package io.github.chenye.ttsreader.tts
 
 import io.github.chenye.ttsreader.model.SentenceSegment
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -63,41 +66,64 @@ class LookaheadAndWavTest {
     }
 
     @Test
-    fun normalizesLowFrameStandardVsAospSwappedWithoutFrame200Misclassification() {
-        // Standard calls with low frames (<= 200) must NOT be misclassified as swapped
-        val std48 = WavAudioUtils.normalizeRangeStart(textLength = 300, start = 0, end = 5, frame = 48)
-        assertEquals(WordMarker(frame = 48, charStart = 0, charEnd = 5), std48)
+    fun rangeStartOrderDetectorDisambiguatesLowFrameStandardAndAospSwappedDeterministically() {
+        // Standard utterance with low frames (<= 200) + spokenText word-boundary disambiguation
+        val stdText = "Hello world today is sunny and bright in San Francisco."
+        val stdDetector = RangeStartOrderDetector(stdText.length, stdText)
+        val m1 = stdDetector.onRangeStart(start = 0, end = 5, frame = 48)
+        assertEquals(listOf(WordMarker(frame = 48, charStart = 0, charEnd = 5)), m1)
+        assertEquals(RangeStartOrder.STANDARD, stdDetector.currentOrder())
 
-        val std150 = WavAudioUtils.normalizeRangeStart(textLength = 300, start = 0, end = 5, frame = 150)
-        assertEquals(WordMarker(frame = 150, charStart = 0, charEnd = 5), std150)
+        val m2 = stdDetector.onRangeStart(start = 6, end = 11, frame = 80)
+        assertEquals(listOf(WordMarker(frame = 80, charStart = 6, charEnd = 11)), m2)
 
-        val std200 = WavAudioUtils.normalizeRangeStart(textLength = 300, start = 0, end = 5, frame = 200)
-        assertEquals(WordMarker(frame = 200, charStart = 0, charEnd = 5), std200)
+        // Genuine AOSP swapped utterance: (markerInFrames, charStart, charEnd) with low frames
+        val swpText = "  world today is fine and clear."
+        val swpDetector = RangeStartOrderDetector(swpText.length, swpText)
+        // Call 1: (0, 2, 7) -> "world" at 2..7 is clean word; (0, 2) "  " is not
+        val s1 = swpDetector.onRangeStart(start = 0, end = 2, frame = 7)
+        assertEquals(listOf(WordMarker(frame = 0, charStart = 2, charEnd = 7)), s1)
+        assertEquals(RangeStartOrder.AOSP_SWAPPED, swpDetector.currentOrder())
 
-        val stdOneChar = WavAudioUtils.normalizeRangeStart(textLength = 300, start = 0, end = 1, frame = 40)
-        assertEquals(WordMarker(frame = 40, charStart = 0, charEnd = 1), stdOneChar)
+        val s2 = swpDetector.onRangeStart(start = 10, end = 8, frame = 13)
+        assertEquals(listOf(WordMarker(frame = 10, charStart = 8, charEnd = 13)), s2)
 
-        // Genuine low-frame AOSP swapped calls: (markerInFrames, charStart, charEnd)
-        val swappedLeadingSpaces = WavAudioUtils.normalizeRangeStart(textLength = 300, start = 0, end = 2, frame = 7)
-        assertEquals(WordMarker(frame = 0, charStart = 2, charEnd = 7), swappedLeadingSpaces)
+        // Without spokenText: ambiguous opening calls buffer until monotonic/unambiguous call locks order
+        val noTextSwp = RangeStartOrderDetector(textLength = 300)
+        assertTrue(noTextSwp.onRangeStart(start = 0, end = 1, frame = 20).isEmpty())
+        assertNull(noTextSwp.currentOrder())
+        // Second call (4800, 21, 27): standardValid=false (21..27 vs start=4800 > textLength), swappedValid=true -> flushes both!
+        val flushed = noTextSwp.onRangeStart(start = 4800, end = 21, frame = 27)
+        assertEquals(RangeStartOrder.AOSP_SWAPPED, noTextSwp.currentOrder())
+        assertEquals(
+            listOf(
+                WordMarker(frame = 0, charStart = 1, charEnd = 20),
+                WordMarker(frame = 4800, charStart = 21, charEnd = 27),
+            ),
+            flushed,
+        )
 
-        val swappedEarlyFrame = WavAudioUtils.normalizeRangeStart(textLength = 300, start = 10, end = 12, frame = 18)
-        assertEquals(WordMarker(frame = 10, charStart = 12, charEnd = 18), swappedEarlyFrame)
-
-        val swappedLongWordAtZero = WavAudioUtils.normalizeRangeStart(textLength = 300, start = 0, end = 1, frame = 20)
-        assertEquals(WordMarker(frame = 0, charStart = 1, charEnd = 20), swappedLongWordAtZero)
+        // Explicit preferredOrder on normalizeRangeStart overrides ambiguity deterministically
+        assertEquals(
+            WordMarker(frame = 48, charStart = 0, charEnd = 5),
+            WavAudioUtils.normalizeRangeStart(300, start = 0, end = 5, frame = 48, RangeStartOrder.STANDARD),
+        )
+        assertEquals(
+            WordMarker(frame = 0, charStart = 5, charEnd = 48),
+            WavAudioUtils.normalizeRangeStart(300, start = 0, end = 5, frame = 48, RangeStartOrder.AOSP_SWAPPED),
+        )
     }
 
     @Test
-    fun normalizesOpeningBreathGroupWordsWithoutSwappedMisclassification() {
-        val m1 = WavAudioUtils.normalizeRangeStart(textLength = 360, start = 0, end = 7, frame = 48)
-        assertEquals(WordMarker(frame = 48, charStart = 0, charEnd = 7), m1)
-
-        val m2 = WavAudioUtils.normalizeRangeStart(textLength = 360, start = 0, end = 9, frame = 80)
-        assertEquals(WordMarker(frame = 80, charStart = 0, charEnd = 9), m2)
-
-        val m3 = WavAudioUtils.normalizeRangeStart(textLength = 360, start = 0, end = 13, frame = 110)
-        assertEquals(WordMarker(frame = 110, charStart = 0, charEnd = 13), m3)
+    fun activeWordMarkerAtFrameReturnsNullBeforeSpeechOnset() {
+        val markers = listOf(
+            WordMarker(frame = 432, charStart = 0, charEnd = 5),
+            WordMarker(frame = 2_400, charStart = 6, charEnd = 11),
+        )
+        assertNull(SentenceAudioBuffer.activeWordMarkerAtFrame(0, markers))
+        assertNull(SentenceAudioBuffer.activeWordMarkerAtFrame(431, markers))
+        assertEquals(markers[0], SentenceAudioBuffer.activeWordMarkerAtFrame(432, markers))
+        assertEquals(markers[1], SentenceAudioBuffer.activeWordMarkerAtFrame(3_000, markers))
     }
 
     @Test
@@ -497,6 +523,764 @@ class LookaheadAndWavTest {
             bytesPerFrame = 2,
         )
         assertEquals(30_000, clamped)
+    }
+
+    @Test
+    fun retains120sHistoryEnforcesByteCapAndFallsBackOnBackwardSeekWhenCurrentUnbuffered() {
+        assertEquals(120_000L, LookaheadBufferModel.RETAINED_WINDOW_MS)
+        assertEquals(32L * 1024L * 1024L, LookaheadBufferModel.MAX_RETAINED_BYTES)
+
+        val defaultModel = LookaheadBufferModel()
+        // 10s per chunk at 24kHz mono 16-bit (480,000 bytes). Put chunks 0..14 (150s), active at 14.
+        for (i in 0..14) {
+            defaultModel.put(
+                SentenceAudioBuffer(
+                    sentenceIndex = i,
+                    sampleRateHz = 24_000,
+                    audioEncoding = WavAudioUtils.ENCODING_PCM_16BIT,
+                    channelCount = 1,
+                    pcmData = ByteArray(480_000),
+                    wordMarkers = emptyList(),
+                ),
+            )
+        }
+        defaultModel.pruneOutsideRetainedWindow(currentSentenceIndex = 14)
+        // Retains 120s before chunk 14 -> chunks 2..13 (12 * 10s = 120s) + 14; chunks 0..1 pruned!
+        assertFalse(0 in defaultModel.bufferedIndices())
+        assertFalse(1 in defaultModel.bufferedIndices())
+        assertTrue(2 in defaultModel.bufferedIndices())
+        assertTrue(14 in defaultModel.bufferedIndices())
+
+        // Defensive byte-cap test: maxRetainedBytes = 1_200_000 (2.5 chunks of 480,000 bytes)
+        val cappedModel = LookaheadBufferModel(
+            retainedWindowMs = 120_000L,
+            maxRetainedBytes = 1_200_000L,
+        )
+        for (i in 0..3) {
+            cappedModel.put(
+                SentenceAudioBuffer(
+                    sentenceIndex = i,
+                    sampleRateHz = 24_000,
+                    audioEncoding = WavAudioUtils.ENCODING_PCM_16BIT,
+                    channelCount = 1,
+                    pcmData = ByteArray(480_000),
+                    wordMarkers = emptyList(),
+                ),
+            )
+        }
+        cappedModel.pruneOutsideRetainedWindow(currentSentenceIndex = 3)
+        // Active chunk 3 (480KB) + chunk 2 (480KB) = 960KB <= 1200KB; chunk 1 would push to 1440KB -> pruned!
+        assertEquals(setOf(2, 3), cappedModel.bufferedIndices())
+        assertTrue(cappedModel.totalBufferedBytes() <= 1_200_000L)
+
+        // Backward seek when current chunk is unbuffered falls back into buffers[clampedCurrent - 1]
+        val seekFallbackModel = LookaheadBufferModel()
+        // Chunk 4 is 20s long (960,000 bytes), chunk 5 is unbuffered
+        seekFallbackModel.put(
+            SentenceAudioBuffer(
+                sentenceIndex = 4,
+                sampleRateHz = 24_000,
+                audioEncoding = WavAudioUtils.ENCODING_PCM_16BIT,
+                channelCount = 1,
+                pcmData = ByteArray(960_000),
+                wordMarkers = emptyList(),
+            ),
+        )
+        val target = seekFallbackModel.resolveSeekByAudioMs(
+            currentSentenceIndex = 5,
+            currentByteOffset = 0,
+            deltaMs = -15_000L,
+            totalSentences = 8,
+        )
+        assertEquals(4, target.sentenceIndex)
+        val targetMs = WavAudioUtils.bytesToDurationMs(
+            byteCount = target.byteOffset.toLong(),
+            sampleRateHz = 24_000,
+            audioEncoding = WavAudioUtils.ENCODING_PCM_16BIT,
+            channelCount = 1,
+        )
+        assertEquals(5_000L, targetMs)
+
+        // When both current (5) and previous (4) are unbuffered, steps back to (4, 0)
+        val unbufferedFallback = LookaheadBufferModel().resolveSeekByAudioMs(
+            currentSentenceIndex = 5,
+            currentByteOffset = 0,
+            deltaMs = -15_000L,
+            totalSentences = 8,
+        )
+        assertEquals(AudioSeekTarget(4, 0), unbufferedFallback)
+
+        // When current (5) IS buffered at offset 0 and previous (4) is unbuffered, -15s steps back to (4, 0)
+        val bufferedCurrentZeroOffset = LookaheadBufferModel()
+        bufferedCurrentZeroOffset.put(
+            SentenceAudioBuffer(
+                sentenceIndex = 5,
+                sampleRateHz = 24_000,
+                audioEncoding = WavAudioUtils.ENCODING_PCM_16BIT,
+                channelCount = 1,
+                pcmData = ByteArray(480_000),
+                wordMarkers = emptyList(),
+            ),
+        )
+        assertEquals(
+            AudioSeekTarget(4, 0),
+            bufferedCurrentZeroOffset.resolveSeekByAudioMs(5, 0, -15_000L, 8),
+        )
+        // Whereas if offset > 0 inside current (5) and previous (4) is unbuffered, rewinds to start of (5, 0)
+        assertEquals(
+            AudioSeekTarget(5, 0),
+            bufferedCurrentZeroOffset.resolveSeekByAudioMs(5, 48_000, -15_000L, 8),
+        )
+    }
+
+    @Test
+    fun audioTrackDrainHelperBoundsStallAndDeadlineAndNeverDestroysNewerGeneration() = runBlocking {
+        assertEquals(160L, AudioTrackDrainHelper.computeTailWaitMs(160L, 500L, 35L))
+        assertEquals(270L, AudioTrackDrainHelper.computeTailWaitMs(160L, 500L, 230L))
+        assertEquals(500L, AudioTrackDrainHelper.computeTailWaitMs(160L, 500L, 700L))
+
+        // 1. Stall detector breaks when head does not advance for 250 ms and releases track for matching gen
+        var clockMs = 1_000L
+        var stopped = false
+        var beforeReleaseCalled = false
+        var released = false
+        val stallOutcome = AudioTrackDrainHelper.drain(
+            gen = 1L,
+            expectedEndFrames = 24_000L,
+            sampleRateHz = 24_000,
+            defaultHalDrainMs = 160L,
+            maxHalDrainMs = 500L,
+            currentGen = { 1L },
+            nowMs = { clockMs },
+            stopTrack = { stopped = true },
+            readHead = { 12_000L }, // stuck halfway
+            readDeviceLatencyMs = { 35L },
+            sleepMs = { dt -> clockMs += dt },
+            onBeforeRelease = { beforeReleaseCalled = true },
+            releaseTrackIfSameGen = { released = true },
+        )
+        assertTrue(stopped)
+        assertEquals(AudioTrackDrainHelper.DrainOutcome.HEAD_STALLED, stallOutcome)
+        assertTrue(beforeReleaseCalled)
+        assertTrue(released)
+
+        // 2. Wall-clock deadline breaks even if head crawls without triggering 250 ms stall
+        var crawlClockMs = 0L
+        var crawlHead = 0L
+        var crawlReleased = false
+        val deadlineOutcome = AudioTrackDrainHelper.drain(
+            gen = 2L,
+            expectedEndFrames = 24_000L, // 1000 ms expected + 500 ms maxHalDrain = 1500 ms deadline
+            sampleRateHz = 24_000,
+            defaultHalDrainMs = 160L,
+            maxHalDrainMs = 500L,
+            currentGen = { 2L },
+            nowMs = { crawlClockMs },
+            stopTrack = {},
+            readHead = { crawlHead },
+            readDeviceLatencyMs = { 35L },
+            sleepMs = { dt ->
+                crawlClockMs += dt
+                crawlHead += 1L // keeps advancing 1 frame per poll so stall detector never fires
+            },
+            onBeforeRelease = {},
+            releaseTrackIfSameGen = { crawlReleased = true },
+        )
+        assertEquals(AudioTrackDrainHelper.DrainOutcome.DEADLINE_TIMEOUT, deadlineOutcome)
+        assertTrue(crawlReleased)
+
+        // 3. Cross-generation change during drain MUST abort immediately without releasing newer gen's track
+        var activeGen = 5L
+        var tailClockMs = 0L
+        var staleBeforeRelease = false
+        var staleReleased = false
+        val abortedOutcome = AudioTrackDrainHelper.drain(
+            gen = 5L,
+            expectedEndFrames = 1_000L,
+            sampleRateHz = 24_000,
+            defaultHalDrainMs = 160L,
+            maxHalDrainMs = 500L,
+            currentGen = { activeGen },
+            nowMs = { tailClockMs },
+            stopTrack = {},
+            readHead = { 1_000L },
+            readDeviceLatencyMs = { 230L }, // 270 ms tail wait
+            sleepMs = { dt ->
+                tailClockMs += dt
+                if (tailClockMs >= 50L) activeGen = 6L // user resumed / jumped!
+            },
+            onBeforeRelease = { staleBeforeRelease = true },
+            releaseTrackIfSameGen = { staleReleased = true },
+        )
+        assertEquals(AudioTrackDrainHelper.DrainOutcome.ABORTED_STALE_GEN, abortedOutcome)
+        assertFalse(staleBeforeRelease)
+        assertFalse(staleReleased)
+    }
+
+    @Test
+    fun lookaheadJobControllerRecreatesLookaheadJobAfterPauseAndQuickResume() {
+        val controller = LookaheadJobController()
+        var currentGen = 1L
+        val gen1Job = Job()
+        assertTrue(controller.ensureRunning(1L, { currentGen }) { gen1Job })
+        assertEquals(1L, controller.currentGen())
+        // Idempotent for same active gen
+        assertFalse(controller.ensureRunning(1L, { currentGen }) { Job() })
+
+        // Pause cancels & clears lookaheadJob, bumping gen to 2
+        currentGen = 2L
+        controller.cancelAndClear()?.cancel()
+        assertTrue(gen1Job.isCancelled)
+        assertEquals(-1L, controller.currentGen())
+
+        // Even if an uncancelled stale job from gen 1 were somehow still active when gen 3 starts,
+        // lookaheadJobGen != 3 forces cancelling the stale job and launching gen 3's lookaheadJob.
+        val stickyGen1Job = Job()
+        currentGen = 1L
+        assertTrue(controller.ensureRunning(1L, { currentGen }) { stickyGen1Job })
+        currentGen = 3L
+        val gen3Job = Job()
+        assertTrue(controller.ensureRunning(3L, { currentGen }) { gen3Job })
+        assertTrue(stickyGen1Job.isCancelled)
+        assertTrue(gen3Job.isActive)
+        assertEquals(3L, controller.currentGen())
+        gen3Job.cancel()
+    }
+
+    @Test
+    fun shortColdChunkWithZeroLiveWritesFallsBackToBufferedWriteWithoutTruncatingWavTail() {
+        val sr = 24_000
+        // 8 ms initial chunk (192 frames < 10 ms analysis window, so nothing emitted live)
+        // + 120 ms WAV tail (2880 frames) present only in tempFile
+        val initialFrames = 192
+        val tailFrames = 2_880
+        val initialShorts = ShortArray(initialFrames) { 4_000 }
+        val tailShorts = ShortArray(tailFrames) { 4_000 }
+        val initialBytes = ChunkPostProcessor.shortsToBytesLe(initialShorts)
+        val fullPcmBytes = ChunkPostProcessor.shortsToBytesLe(initialShorts + tailShorts)
+
+        val session = ChunkPostProcessor().createStreamingSession(sr, channelCount = 1)
+        val liveOut = session.processIncomingPcm(initialBytes)
+        assertEquals(0, liveOut.size)
+
+        // Cold Done gate must NOT stream-flush session.finish() when nothing was written live,
+        // so it falls through to offline ChunkPostProcessor + writeBufferedChunkToTrack for the full WAV + tail.
+        assertFalse(ColdChunkDoneDecision.shouldStreamTailAndFinishSession(wroteLiveAudio = false))
+        assertTrue(ColdChunkDoneDecision.shouldStreamTailAndFinishSession(wroteLiveAudio = true))
+        val offlineProcessed = ChunkPostProcessor().process(
+            pcmData = fullPcmBytes,
+            sampleRateHz = sr,
+            audioEncoding = WavAudioUtils.ENCODING_PCM_16BIT,
+            channelCount = 1,
+        )
+        assertTrue(offlineProcessed.pcmData.size > initialBytes.size)
+        assertTrue(
+            ColdChunkDoneDecision.shouldFallbackToBufferedWrite(
+                wroteLiveAudio = false,
+                streamingTimelineAppended = false,
+                processedPcmNotEmpty = offlineProcessed.pcmData.isNotEmpty(),
+                hasSavedBuffer = true,
+            ),
+        )
+    }
+
+    @Test
+    fun nextChunkResolverAdvancesPastDroppedNanoBlockInsteadOfReplayingCurrentChunk() {
+        val oldSegments = listOf(
+            SentenceSegment(0, 0, "Block zero.", false, 0, 11),
+            SentenceSegment(1, 1, "Dropped promo.", false, 12, 26),
+            SentenceSegment(2, 2, "Block two.", false, 27, 37),
+        )
+        val oldChunks = SynthChunkPacker.pack(oldSegments, startIndex = 0, breathGroupEnabled = false)
+        val oldKeys = SegmentRemapper.buildChunkKeys(oldChunks, SegmentRemapper.buildKeys(oldSegments))
+
+        // Nano drops block 1 while audio is playing block 0 (currentChunkIndex = 0),
+        // after playbackJob already fed block 1 (oldChunks[1], oldKeys[1]).
+        val newSegments = listOf(
+            SentenceSegment(0, 0, "Block zero.", false, 0, 11),
+            SentenceSegment(1, 2, "Block two.", false, 12, 22),
+        )
+        val newChunks = SynthChunkPacker.pack(newSegments, startIndex = 0, breathGroupEnabled = false)
+        val newKeys = SegmentRemapper.buildChunkKeys(newChunks, SegmentRemapper.buildKeys(newSegments))
+
+        val nextIdx = NextChunkResolver.resolveNextChunkIndex(
+            chunks = newChunks,
+            chunkKeys = newKeys,
+            previousFedChunk = oldChunks[1],
+            previousFedChunkKey = oldKeys[1],
+            currentChunkIndex = 0,
+        )
+        // Must advance to block 2 (index 1 in newChunks), NEVER replay index 0!
+        assertEquals(1, nextIdx)
+
+        // If the dropped block was the trailing block, advances to newChunks.size (EOF)
+        val trailingDropped = NextChunkResolver.resolveNextChunkIndex(
+            chunks = newChunks.subList(0, 1),
+            chunkKeys = newKeys.subList(0, 1),
+            previousFedChunk = oldChunks[2],
+            previousFedChunkKey = oldKeys[2],
+            currentChunkIndex = 0,
+        )
+        assertEquals(1, trailingDropped)
+    }
+
+    @Test
+    fun resolvePostAwaitAdvancesPastDroppedAwaitedBlockAndSignalsEndOfDocumentOnDroppedTrailingBlock() {
+        val oldSegments = listOf(
+            SentenceSegment(0, 0, "Block zero.", false, 0, 11),
+            SentenceSegment(1, 1, "Dropped middle promo.", false, 12, 33),
+            SentenceSegment(2, 2, "Block two.", false, 34, 44),
+            SentenceSegment(3, 3, "Dropped trailing footer.", false, 45, 69),
+        )
+        val oldChunks = SynthChunkPacker.pack(oldSegments, startIndex = 0, breathGroupEnabled = false)
+        val oldKeys = SegmentRemapper.buildChunkKeys(oldChunks, SegmentRemapper.buildKeys(oldSegments))
+
+        // Nano drops block 1 and trailing block 3 while audio is playing block 0 (currentChunkIndex = 0).
+        val newSegments = listOf(
+            SentenceSegment(0, 0, "Block zero.", false, 0, 11),
+            SentenceSegment(1, 2, "Block two.", false, 12, 22),
+        )
+        val newChunks = SynthChunkPacker.pack(newSegments, startIndex = 0, breathGroupEnabled = false)
+        val newKeys = SegmentRemapper.buildChunkKeys(newChunks, SegmentRemapper.buildKeys(newSegments))
+
+        // 1. !isFirstChunk awaiting dropped middle block 1 -> advances to surviving block 2 (index 1), NOT 0!
+        val midDroppedRes = NextChunkResolver.resolvePostAwait(
+            chunks = newChunks,
+            chunkKeys = newKeys,
+            awaitedChunk = oldChunks[1],
+            awaitedChunkKey = oldKeys[1],
+            currentChunkIndex = 0,
+            isFirstChunk = false,
+        )
+        assertEquals(NextChunkResolver.PostAwaitResolution.PlayChunk(1), midDroppedRes)
+
+        // 2. !isFirstChunk awaiting dropped trailing block 3 -> EndOfDocument (no unexpected-stop error!)
+        val trailingDroppedRes = NextChunkResolver.resolvePostAwait(
+            chunks = newChunks,
+            chunkKeys = newKeys,
+            awaitedChunk = oldChunks[3],
+            awaitedChunkKey = oldKeys[3],
+            currentChunkIndex = 1,
+            isFirstChunk = false,
+        )
+        assertEquals(NextChunkResolver.PostAwaitResolution.EndOfDocument, trailingDroppedRes)
+
+        // 3. !isFirstChunk awaiting surviving block 2 -> resolves its shifted index (1) directly
+        val survivingRes = NextChunkResolver.resolvePostAwait(
+            chunks = newChunks,
+            chunkKeys = newKeys,
+            awaitedChunk = oldChunks[2],
+            awaitedChunkKey = oldKeys[2],
+            currentChunkIndex = 0,
+            isFirstChunk = false,
+        )
+        assertEquals(NextChunkResolver.PostAwaitResolution.PlayChunk(1), survivingRes)
+
+        // 4. isFirstChunk == true fallback keeps coerced currentChunkIndex when key is absent
+        val firstChunkFallbackRes = NextChunkResolver.resolvePostAwait(
+            chunks = newChunks,
+            chunkKeys = newKeys,
+            awaitedChunk = oldChunks[1],
+            awaitedChunkKey = oldKeys[1],
+            currentChunkIndex = 99,
+            isFirstChunk = true,
+        )
+        assertEquals(NextChunkResolver.PostAwaitResolution.PlayChunk(1), firstChunkFallbackRes)
+    }
+
+    @Test
+    fun resolvePostPauseStepAndPostAwaitStepHandleIndexShiftsAndKeyCheckedInFlight() {
+        val oldSegments = listOf(
+            SentenceSegment(0, 0, "Block zero.", false, 0, 11),
+            SentenceSegment(1, 1, "Dropped promo.", false, 12, 26),
+            SentenceSegment(2, 2, "Block two.", false, 27, 37),
+            SentenceSegment(3, 3, "Dropped footer.", false, 38, 53),
+        )
+        val oldChunks = SynthChunkPacker.pack(oldSegments, startIndex = 0, breathGroupEnabled = false)
+        val oldKeys = SegmentRemapper.buildChunkKeys(oldChunks, SegmentRemapper.buildKeys(oldSegments))
+
+        // Nano drops block 1 and trailing block 3 during silence pause; block 2 shifts from index 2 to 1.
+        val newSegments = listOf(
+            SentenceSegment(0, 0, "Block zero.", false, 0, 11),
+            SentenceSegment(1, 2, "Block two.", false, 12, 22),
+        )
+        val newChunks = SynthChunkPacker.pack(newSegments, startIndex = 0, breathGroupEnabled = false)
+        val newKeys = SegmentRemapper.buildChunkKeys(newChunks, SegmentRemapper.buildKeys(newSegments))
+
+        fun buf(idx: Int, byteMarker: Byte) = SentenceAudioBuffer(
+            sentenceIndex = idx,
+            sampleRateHz = 24_000,
+            audioEncoding = WavAudioUtils.ENCODING_PCM_16BIT,
+            channelCount = 1,
+            pcmData = ByteArray(480) { byteMarker },
+            wordMarkers = emptyList(),
+        )
+
+        // 1. Paused before dropped block 1 -> advances to surviving block 2 at shifted index 1,
+        // ignores stale-key in-flight at index 1, and attaches only when gen + chunkKey match.
+        val emptyBufferModel = LookaheadBufferModel()
+        val staleKeyInFlight = TtsLookaheadEngine.InFlightSynthesis(
+            gen = 7L,
+            chunkKey = oldKeys[1], // mismatched key from pre-shift index 1
+            deferred = CompletableDeferred(),
+            isColdPlayback = false,
+            utteranceId = "u-stale-key",
+        )
+        val staleGenInFlight = TtsLookaheadEngine.InFlightSynthesis(
+            gen = 6L,
+            chunkKey = newKeys[1],
+            deferred = CompletableDeferred(),
+            isColdPlayback = false,
+            utteranceId = "u-stale-gen",
+        )
+        val matchingInFlight = TtsLookaheadEngine.InFlightSynthesis(
+            gen = 7L,
+            chunkKey = newKeys[1],
+            deferred = CompletableDeferred(),
+            isColdPlayback = false,
+            utteranceId = "u-match",
+        )
+
+        val mismatchRes = NextChunkResolver.resolvePostPauseStep(
+            gen = 7L,
+            chunks = newChunks,
+            chunkKeys = newKeys,
+            pausedChunk = oldChunks[1],
+            pausedChunkKey = oldKeys[1],
+            isFirstChunk = false,
+            currentChunkIndex = 0,
+            currentByteOffset = 0,
+            totalSegments = newSegments.size,
+            bufferModel = emptyBufferModel,
+            inFlightSyntheses = mapOf(1 to staleKeyInFlight),
+        ) as NextChunkResolver.PostPauseStep.PlayChunk
+        assertEquals(1, mismatchRes.chunkIndex)
+        assertEquals(newKeys[1], mismatchRes.chunkKey)
+        assertEquals(newSegments.size, mismatchRes.totalSegments)
+        assertNull(mismatchRes.cachedBuffer)
+        assertNull(mismatchRes.existingInFlight)
+
+        val staleGenRes = NextChunkResolver.resolvePostPauseStep(
+            gen = 7L,
+            chunks = newChunks,
+            chunkKeys = newKeys,
+            pausedChunk = oldChunks[1],
+            pausedChunkKey = oldKeys[1],
+            isFirstChunk = false,
+            currentChunkIndex = 0,
+            currentByteOffset = 0,
+            totalSegments = newSegments.size,
+            bufferModel = emptyBufferModel,
+            inFlightSyntheses = mapOf(1 to staleGenInFlight),
+        ) as NextChunkResolver.PostPauseStep.PlayChunk
+        assertNull(staleGenRes.existingInFlight)
+
+        val matchRes = NextChunkResolver.resolvePostPauseStep(
+            gen = 7L,
+            chunks = newChunks,
+            chunkKeys = newKeys,
+            pausedChunk = oldChunks[1],
+            pausedChunkKey = oldKeys[1],
+            isFirstChunk = false,
+            currentChunkIndex = 0,
+            currentByteOffset = 0,
+            totalSegments = newSegments.size,
+            bufferModel = emptyBufferModel,
+            inFlightSyntheses = mapOf(1 to matchingInFlight),
+        ) as NextChunkResolver.PostPauseStep.PlayChunk
+        assertEquals(matchingInFlight, matchRes.existingInFlight)
+
+        // 2. Cached buffer at shifted index 1 is picked up atomically after pause.
+        val populatedBufferModel = LookaheadBufferModel().apply { put(buf(1, 42)) }
+        val cachedRes = NextChunkResolver.resolvePostPauseStep(
+            gen = 7L,
+            chunks = newChunks,
+            chunkKeys = newKeys,
+            pausedChunk = oldChunks[1],
+            pausedChunkKey = oldKeys[1],
+            isFirstChunk = false,
+            currentChunkIndex = 0,
+            currentByteOffset = 0,
+            totalSegments = newSegments.size,
+            bufferModel = populatedBufferModel,
+            inFlightSyntheses = emptyMap(),
+        ) as NextChunkResolver.PostPauseStep.PlayChunk
+        assertEquals(1, cachedRes.chunkIndex)
+        assertEquals(42.toByte(), cachedRes.cachedBuffer!!.pcmData[0])
+
+        // 3. Paused before dropped trailing block 3 -> EndOfDocument.
+        val eofPauseRes = NextChunkResolver.resolvePostPauseStep(
+            gen = 7L,
+            chunks = newChunks,
+            chunkKeys = newKeys,
+            pausedChunk = oldChunks[3],
+            pausedChunkKey = oldKeys[3],
+            isFirstChunk = false,
+            currentChunkIndex = 1,
+            currentByteOffset = 0,
+            totalSegments = newSegments.size,
+            bufferModel = populatedBufferModel,
+            inFlightSyntheses = emptyMap(),
+        )
+        assertEquals(NextChunkResolver.PostPauseStep.EndOfDocument, eofPauseRes)
+
+        // 4. resolvePostAwaitStep uses awaitedBuffer when surviving chunk shifted index,
+        // falls back to bufferModel.get(resolvedIdx) when awaited chunk itself was dropped,
+        // and attaches to matching existingInFlight when readyBuffer is null.
+        val awaitedSurvivedBuf = buf(2, 99)
+        val postAwaitSurvived = NextChunkResolver.resolvePostAwaitStep(
+            gen = 7L,
+            chunks = newChunks,
+            chunkKeys = newKeys,
+            awaitedChunk = oldChunks[2],
+            awaitedChunkKey = oldKeys[2],
+            awaitedBuffer = awaitedSurvivedBuf,
+            isFirstChunk = false,
+            currentChunkIndex = 0,
+            currentByteOffset = 0,
+            totalSegments = newSegments.size,
+            bufferModel = populatedBufferModel,
+            inFlightSyntheses = mapOf(1 to matchingInFlight),
+        ) as NextChunkResolver.PostAwaitStep.PlayChunk
+        assertEquals(1, postAwaitSurvived.chunkIndex)
+        assertEquals(99.toByte(), postAwaitSurvived.readyBuffer!!.pcmData[0])
+        assertNull(postAwaitSurvived.existingInFlight)
+
+        val postAwaitDropped = NextChunkResolver.resolvePostAwaitStep(
+            gen = 7L,
+            chunks = newChunks,
+            chunkKeys = newKeys,
+            awaitedChunk = oldChunks[1],
+            awaitedChunkKey = oldKeys[1],
+            awaitedBuffer = null,
+            isFirstChunk = false,
+            currentChunkIndex = 0,
+            currentByteOffset = 0,
+            totalSegments = newSegments.size,
+            bufferModel = populatedBufferModel,
+            inFlightSyntheses = emptyMap(),
+        ) as NextChunkResolver.PostAwaitStep.PlayChunk
+        assertEquals(1, postAwaitDropped.chunkIndex)
+        assertEquals(42.toByte(), postAwaitDropped.readyBuffer!!.pcmData[0])
+        assertNull(postAwaitDropped.existingInFlight)
+
+        val postAwaitInFlight = NextChunkResolver.resolvePostAwaitStep(
+            gen = 7L,
+            chunks = newChunks,
+            chunkKeys = newKeys,
+            awaitedChunk = oldChunks[1],
+            awaitedChunkKey = oldKeys[1],
+            awaitedBuffer = null,
+            isFirstChunk = false,
+            currentChunkIndex = 0,
+            currentByteOffset = 0,
+            totalSegments = newSegments.size,
+            bufferModel = emptyBufferModel,
+            inFlightSyntheses = mapOf(1 to matchingInFlight),
+        ) as NextChunkResolver.PostAwaitStep.PlayChunk
+        assertEquals(1, postAwaitInFlight.chunkIndex)
+        assertEquals(newKeys[1], postAwaitInFlight.chunkKey)
+        assertNull(postAwaitInFlight.readyBuffer)
+        assertEquals(matchingInFlight, postAwaitInFlight.existingInFlight)
+
+        val postAwaitMismatchedInFlight = NextChunkResolver.resolvePostAwaitStep(
+            gen = 7L,
+            chunks = newChunks,
+            chunkKeys = newKeys,
+            awaitedChunk = oldChunks[1],
+            awaitedChunkKey = oldKeys[1],
+            awaitedBuffer = null,
+            isFirstChunk = false,
+            currentChunkIndex = 0,
+            currentByteOffset = 0,
+            totalSegments = newSegments.size,
+            bufferModel = emptyBufferModel,
+            inFlightSyntheses = mapOf(1 to staleKeyInFlight),
+        ) as NextChunkResolver.PostAwaitStep.PlayChunk
+        assertNull(postAwaitMismatchedInFlight.readyBuffer)
+        assertNull(postAwaitMismatchedInFlight.existingInFlight)
+
+        val postAwaitEof = NextChunkResolver.resolvePostAwaitStep(
+            gen = 7L,
+            chunks = newChunks,
+            chunkKeys = newKeys,
+            awaitedChunk = oldChunks[3],
+            awaitedChunkKey = oldKeys[3],
+            awaitedBuffer = null,
+            isFirstChunk = false,
+            currentChunkIndex = 1,
+            currentByteOffset = 0,
+            totalSegments = newSegments.size,
+            bufferModel = populatedBufferModel,
+            inFlightSyntheses = emptyMap(),
+        )
+        assertEquals(NextChunkResolver.PostAwaitStep.EndOfDocument, postAwaitEof)
+
+        // 5. Missing chunkKey when chunkKeys is shorter than chunks returns EndOfDocument (not stale key fallback).
+        val shortKeys = newKeys.subList(0, 1)
+        val shortPauseRes = NextChunkResolver.resolvePostPauseStep(
+            gen = 7L,
+            chunks = newChunks,
+            chunkKeys = shortKeys,
+            pausedChunk = oldChunks[1],
+            pausedChunkKey = oldKeys[1],
+            isFirstChunk = false,
+            currentChunkIndex = 0,
+            currentByteOffset = 0,
+            totalSegments = newSegments.size,
+            bufferModel = emptyBufferModel,
+            inFlightSyntheses = emptyMap(),
+        )
+        assertEquals(NextChunkResolver.PostPauseStep.EndOfDocument, shortPauseRes)
+
+        val shortAwaitRes = NextChunkResolver.resolvePostAwaitStep(
+            gen = 7L,
+            chunks = newChunks,
+            chunkKeys = shortKeys,
+            awaitedChunk = oldChunks[1],
+            awaitedChunkKey = oldKeys[1],
+            awaitedBuffer = null,
+            isFirstChunk = false,
+            currentChunkIndex = 0,
+            currentByteOffset = 0,
+            totalSegments = newSegments.size,
+            bufferModel = emptyBufferModel,
+            inFlightSyntheses = emptyMap(),
+        )
+        assertEquals(NextChunkResolver.PostAwaitStep.EndOfDocument, shortAwaitRes)
+    }
+
+    @Test
+    fun resolveColdStartTargetTracksShiftedBufferedInFlightAndDroppedKeys() {
+        val oldSegments = listOf(
+            SentenceSegment(0, 0, "Block zero.", false, 0, 11),
+            SentenceSegment(1, 1, "Dropped promo.", false, 12, 26),
+            SentenceSegment(2, 2, "Block two.", false, 27, 37),
+        )
+        val oldChunks = SynthChunkPacker.pack(oldSegments, startIndex = 0, breathGroupEnabled = false)
+        val oldKeys = SegmentRemapper.buildChunkKeys(oldChunks, SegmentRemapper.buildKeys(oldSegments))
+
+        // While cold start suspended in ensureTtsBound(), block 1 was dropped so block 2 shifted 2 -> 1.
+        val newSegments = listOf(
+            SentenceSegment(0, 0, "Block zero.", false, 0, 11),
+            SentenceSegment(1, 2, "Block two.", false, 12, 22),
+        )
+        val newChunks = SynthChunkPacker.pack(newSegments, startIndex = 0, breathGroupEnabled = false)
+        val newKeys = SegmentRemapper.buildChunkKeys(newChunks, SegmentRemapper.buildKeys(newSegments))
+
+        val emptyBufferModel = LookaheadBufferModel()
+        val shiftedTarget = NextChunkResolver.resolveColdStartTarget(
+            expectedGen = 5L,
+            currentGen = 5L,
+            chunks = newChunks,
+            chunkKeys = newKeys,
+            chunkKey = oldKeys[2],
+            bufferModel = emptyBufferModel,
+            inFlightSyntheses = emptyMap(),
+        )
+        assertEquals(NextChunkResolver.ColdStartTarget.StartCold(chunkIndex = 1), shiftedTarget)
+
+        // Lookahead finished buffering shifted block 2 at liveIdx=1 during ensureTtsBound().
+        val bufferedAtLiveIdx = SentenceAudioBuffer(
+            sentenceIndex = 1,
+            sampleRateHz = 24_000,
+            audioEncoding = WavAudioUtils.ENCODING_PCM_16BIT,
+            channelCount = 1,
+            pcmData = ByteArray(480) { 17 },
+            wordMarkers = emptyList(),
+        )
+        val populatedBufferModel = LookaheadBufferModel().apply { put(bufferedAtLiveIdx) }
+        val bufferedTarget = NextChunkResolver.resolveColdStartTarget(
+            expectedGen = 5L,
+            currentGen = 5L,
+            chunks = newChunks,
+            chunkKeys = newKeys,
+            chunkKey = oldKeys[2],
+            bufferModel = populatedBufferModel,
+            inFlightSyntheses = emptyMap(),
+        )
+        assertEquals(
+            NextChunkResolver.ColdStartTarget.AlreadyBuffered(chunkIndex = 1, buffer = bufferedAtLiveIdx),
+            bufferedTarget,
+        )
+
+        // Lookahead started synthesizing shifted block 2 at liveIdx=1 during ensureTtsBound().
+        val matchingInFlight = TtsLookaheadEngine.InFlightSynthesis(
+            gen = 5L,
+            chunkKey = newKeys[1],
+            deferred = CompletableDeferred(),
+            isColdPlayback = false,
+            utteranceId = "u-live",
+        )
+        val inFlightTarget = NextChunkResolver.resolveColdStartTarget(
+            expectedGen = 5L,
+            currentGen = 5L,
+            chunks = newChunks,
+            chunkKeys = newKeys,
+            chunkKey = oldKeys[2],
+            bufferModel = emptyBufferModel,
+            inFlightSyntheses = mapOf(1 to matchingInFlight),
+        )
+        assertEquals(
+            NextChunkResolver.ColdStartTarget.AlreadyInFlight(chunkIndex = 1, existingInFlight = matchingInFlight),
+            inFlightTarget,
+        )
+
+        // Stale-gen or mismatched-key entry at liveIdx=1 does not block cold start.
+        val staleGenInFlight = matchingInFlight.copy(gen = 4L)
+        val staleKeyInFlight = matchingInFlight.copy(chunkKey = oldKeys[1])
+        assertEquals(
+            NextChunkResolver.ColdStartTarget.StartCold(chunkIndex = 1),
+            NextChunkResolver.resolveColdStartTarget(
+                expectedGen = 5L,
+                currentGen = 5L,
+                chunks = newChunks,
+                chunkKeys = newKeys,
+                chunkKey = oldKeys[2],
+                bufferModel = emptyBufferModel,
+                inFlightSyntheses = mapOf(1 to staleGenInFlight),
+            ),
+        )
+        assertEquals(
+            NextChunkResolver.ColdStartTarget.StartCold(chunkIndex = 1),
+            NextChunkResolver.resolveColdStartTarget(
+                expectedGen = 5L,
+                currentGen = 5L,
+                chunks = newChunks,
+                chunkKeys = newKeys,
+                chunkKey = oldKeys[2],
+                bufferModel = emptyBufferModel,
+                inFlightSyntheses = mapOf(1 to staleKeyInFlight),
+            ),
+        )
+
+        // Dropped chunkKey during ensureTtsBound() returns Dropped.
+        assertEquals(
+            NextChunkResolver.ColdStartTarget.Dropped,
+            NextChunkResolver.resolveColdStartTarget(
+                expectedGen = 5L,
+                currentGen = 5L,
+                chunks = newChunks,
+                chunkKeys = newKeys,
+                chunkKey = oldKeys[1],
+                bufferModel = emptyBufferModel,
+                inFlightSyntheses = emptyMap(),
+            ),
+        )
+
+        // Generation change during ensureTtsBound() returns StaleGeneration.
+        assertEquals(
+            NextChunkResolver.ColdStartTarget.StaleGeneration,
+            NextChunkResolver.resolveColdStartTarget(
+                expectedGen = 5L,
+                currentGen = 6L,
+                chunks = newChunks,
+                chunkKeys = newKeys,
+                chunkKey = oldKeys[2],
+                bufferModel = emptyBufferModel,
+                inFlightSyntheses = emptyMap(),
+            ),
+        )
     }
 
     private fun buildTestWavBytes(

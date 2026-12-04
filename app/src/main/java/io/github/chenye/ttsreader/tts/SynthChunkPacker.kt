@@ -51,18 +51,21 @@ data class SynthChunk(
         }
         if (markers.isNotEmpty()) {
             val activeMarker = SentenceAudioBuffer.activeWordMarkerAtFrame(frame, markers)
-            if (activeMarker != null) {
-                val span = findSpanForSpokenOffset(activeMarker.charStart)
-                val localStart = (activeMarker.charStart - span.spokenStart).coerceIn(0, span.spokenLength)
-                val localEnd = (activeMarker.charEnd - span.spokenStart).coerceIn(localStart, span.spokenLength)
-                val displayRange = span.offsetMapper.mapSpokenSpanToDisplay(localStart, localEnd)
-                val charOffset = displayRange?.first ?: estimateDisplayOffset(span, localStart)
-                return ChunkPlaybackPosition(
-                    segmentIndex = span.segmentIndex,
-                    charOffsetInSentence = charOffset,
-                    activeWordRange = displayRange,
+                ?: return ChunkPlaybackPosition(
+                    segmentIndex = firstSegmentIndex,
+                    charOffsetInSentence = 0,
+                    activeWordRange = null,
                 )
-            }
+            val span = findSpanForSpokenOffset(activeMarker.charStart)
+            val localStart = (activeMarker.charStart - span.spokenStart).coerceIn(0, span.spokenLength)
+            val localEnd = (activeMarker.charEnd - span.spokenStart).coerceIn(localStart, span.spokenLength)
+            val displayRange = span.offsetMapper.mapSpokenSpanToDisplay(localStart, localEnd)
+            val charOffset = displayRange?.first ?: estimateDisplayOffset(span, localStart)
+            return ChunkPlaybackPosition(
+                segmentIndex = span.segmentIndex,
+                charOffsetInSentence = charOffset,
+                activeWordRange = displayRange,
+            )
         }
 
         if (totalFrames > 0 && spokenText.isNotEmpty()) {

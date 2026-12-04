@@ -95,6 +95,8 @@ import io.github.chenye.ttsreader.model.DocumentRepository
 import io.github.chenye.ttsreader.model.ExtractedBlock
 import io.github.chenye.ttsreader.model.ExtractedDocument
 import io.github.chenye.ttsreader.model.ExtractionMethod
+import io.github.chenye.ttsreader.model.TextProgressMapper
+import io.github.chenye.ttsreader.service.PlaybackSnapshot
 import io.github.chenye.ttsreader.service.ReaderAccessibilityService
 import io.github.chenye.ttsreader.service.ReaderPlaybackService
 import io.github.chenye.ttsreader.service.ReaderTileService
@@ -116,6 +118,7 @@ class ReaderActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         val preferences = ReaderPreferences.getInstance(applicationContext)
+        DocumentRepository.ensureHydrated(applicationContext)
         handleIncomingIntent(intent, preferences)
 
         setContent {
@@ -464,6 +467,11 @@ private fun ReaderConsoleScreen(
         if (doc.extractionMethod == ExtractionMethod.SHARED_URL && doc.sourceLabel == "Loading article…") {
             return@LaunchedEffect
         }
+        if (docState.aiCleanStatus == AiCleanStatus.APPLIED ||
+            docState.aiCleanStatus == AiCleanStatus.SKIPPED
+        ) {
+            return@LaunchedEffect
+        }
         if (doc.blocks.size <= 2) return@LaunchedEffect
 
         DocumentRepository.updateAiCleanState(doc.id, AiCleanStatus.CLEANING)
@@ -490,6 +498,27 @@ private fun ReaderConsoleScreen(
 
     val activeDoc = docState.activeDocument
     val segments = docState.segments
+    val effectivePlayback = remember(playback, activeDoc, segments, docState.restoredSentenceIndex) {
+        if (activeDoc == null || playback.documentId == activeDoc.id) {
+            playback
+        } else {
+            val clampedIdx = docState.restoredSentenceIndex.coerceIn(0, (segments.size - 1).coerceAtLeast(0))
+            val percent = TextProgressMapper.progressPercent(segments, clampedIdx, 0)
+            PlaybackSnapshot(
+                documentId = activeDoc.id,
+                title = activeDoc.title,
+                isPlaying = false,
+                isBuffering = false,
+                currentSentenceIndex = clampedIdx,
+                currentCharOffsetInSentence = 0,
+                activeWordRange = null,
+                progressPercent = percent,
+                bufferedAheadMs = 0L,
+                totalSentences = segments.size,
+                statusError = null,
+            )
+        }
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
@@ -631,12 +660,12 @@ private fun ReaderConsoleScreen(
         },
         bottomBar = {
             BottomPlayerBar(
-                playback = playback,
+                playback = effectivePlayback,
                 hasDocument = segments.isNotEmpty(),
                 totalSegments = segments.size,
                 onPlayPause = {
                     ensureNotificationPermissionIfNeeded()
-                    val action = if (playback.isPlaying) {
+                    val action = if (effectivePlayback.isPlaying) {
                         ReaderPlaybackService.ACTION_PAUSE
                     } else {
                         ReaderPlaybackService.ACTION_SYNC_AND_PLAY
@@ -737,8 +766,9 @@ private fun ReaderConsoleScreen(
                 ReaderDocumentView(
                     document = activeDoc,
                     segments = segments,
-                    activeSentenceIndex = playback.currentSentenceIndex,
-                    activeWordRange = playback.activeWordRange,
+                    activeSentenceIndex = effectivePlayback.currentSentenceIndex,
+                    activeWordRange = effectivePlayback.activeWordRange,
+                    activeCharOffsetInSentence = effectivePlayback.currentCharOffsetInSentence,
                     statusNotice = docState.statusBannerMessage,
                     accessibilityEnabled = a11yEnabledInSettings,
                     accessibilityConnected = a11yConnected,
