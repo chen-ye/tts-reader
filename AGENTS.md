@@ -27,3 +27,4 @@ See `README.md` for the overview, build commands, and setup. This file records n
 - **Kotlin 2.5.0 return-value checks**: Consume `Result` values from `runCatching { ... }` (e.g., `.let { }`).
 - Avoid `material-icons-extended`; use curated vector drawables in `res/drawable/ic_*.xml`.
 - Keep `>=48dp` minimum touch targets and `MaterialTheme.colorScheme` semantic roles (no hardcoded colors in composables).
+- **Same-key debug signing**: `app/build.gradle.kts` configures `buildTypes.debug` to reuse `signingConfigs.release` when `hasReleaseSigning` is `true` (used by `./scripts/install-debug.sh` + `signing.env.op`), leaving the default debug keystore intact when signing env vars/properties are unset so CI and fresh checkouts work with zero setup.

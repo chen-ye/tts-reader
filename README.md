@@ -42,3 +42,13 @@ With Android Studio's bundled JBR on macOS:
 ```bash
 ./gradlew -Dorg.gradle.java.home="/Applications/Android Studio.app/Contents/jbr/Contents/Home" clean testDebugUnitTest lintDebug assembleDebug --console=plain
 ```
+
+### Same-key local debug install (1Password)
+
+To build and install a local `debug` APK signed with the same key as GitHub Releases (updating in place over `prerelease` or tagged release installs without uninstalling):
+
+```bash
+./scripts/install-debug.sh
+```
+
+By default this runs `installDebug`; pass any Gradle tasks to override (for example `./scripts/install-debug.sh assembleDebug`). It resolves `signing.env.op` and the keystore attachment via the 1Password CLI (`OP_ACCOUNT` defaults to `my.1password.com`).
