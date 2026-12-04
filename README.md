@@ -1,18 +1,26 @@
 # TTS Reader (Android)
 
-An Android Reading Mode & Lookahead System Text-to-Speech reader built with Material Design 3 ("The Quiet Console"), Readability-style Accessibility tree distillation, single-viewport ML Kit OCR fallback, Share-sheet Readability4J URL extraction, optional Gemini Nano block cleaning, watermarked PCM lookahead streaming, and a `0..100` text-progress `MediaSession`.
+An Android Reading Mode & Lookahead System Text-to-Speech reader built with Material Design 3 ("The Quiet Console"), a translucent-scrim popover sheet, continuous prose with word-level highlighting, Readability-style Accessibility tree distillation, single-viewport ML Kit OCR fallback, Share-sheet Readability4J URL extraction, optional Gemini Nano block cleaning, watermarked PCM lookahead streaming, and a `0..100` text-progress `MediaSession`.
+
+<p align="center">
+  <img src="docs/screenshots/pixel-11-pro.png" width="340" alt="TTS Reader popover sheet on Pixel 11 Pro showing extracted article prose with active word highlighting and lookahead playback controls" />
+</p>
 
 ## Architecture
 
+- **Popover Sheet & Continuous Prose UI**:
+  - `ReaderActivity` (`Theme.Reader.Sheet`, `singleTask`, `excludeFromRecents`): Launches as a translucent-scrim popover sheet (`28dp` rounded top corners, drag handle, tap-scrim or swipe-down to dismiss, and swipe-up or expand toggle for full-screen reading with predictive back collapse).
+  - `ReaderDocumentView`: Renders an editorial header (extraction method pill, source app/domain, read time & word count, headline) above continuous flowing prose (`AnnotatedString` paragraphs constrained to `680dp` max width, tap-any-sentence to jump/play, subtle active-sentence tint, and bold `primaryContainer` word highlighting).
+  - `BottomPlayerBar`: `0..100` text-progress scrub bar, live sentence counter & lookahead buffer telemetry, and 5-action transport (`Prev`, `-15s`, `Play/Pause`, `+15s`, `Next`).
+  - `VoicePickerSheet`: Discovers installed Android TTS engines (such as [`GenAI System TTS`](https://github.com/chen-ye/genai-system-tts) and Google TTS) and voices with `0.5x`–`2.5x` speed and `0.5x`–`2.0x` pitch controls.
 - **Triggers & Extraction**:
-  - `ReaderAccessibilityService`: Accessibility button & Quick Settings tile companion trigger; snapshots `rootInActiveWindow` + `windows`, runs `AccessibilityTreeDistiller`, and falls back to single-viewport screenshot + ML Kit OCR (`com.google.mlkit:text-recognition:16.0.1`) only when extracted prose `< 80` chars.
-  - `ReaderTileService`: Quick Settings tile (`TileService`) linked to `ReaderAccessibilityService`.
-  - `ShareUrlExtractor`: Handles `ACTION_SEND` (`text/plain`) URLs/text via OkHttp + `Readability4J`.
-  - `NanoBlockFilter`: Optional non-blocking foreground cleanup via ML Kit `genai-prompt:1.0.0-beta5` with automatic silent fallback.
+  - `ReaderAccessibilityService` & `ReaderTileService`: Accessibility button and Quick Settings tile companion trigger; enables Chromium `kAXModeComplete` via `reader_accessibility_service.xml` event types, snapshots `rootInActiveWindow` + `windows` (including `chromeRole`, `cssDisplay`, and unclipped bounds extras via `AccessibilityNodeSnapshotter`), runs `AccessibilityTreeDistiller`, and falls back to single-viewport `takeScreenshotOfWindow` / `takeScreenshot` + ML Kit OCR (`com.google.mlkit:text-recognition:16.0.1`) only when extracted prose is `< 80` chars.
+  - `ShareUrlExtractor`: Handles `ACTION_SEND` (`text/plain`) URLs/text via OkHttp + Jsoup DOM pre-cleaning (`preCleanDocument`, `selectBestContentRoot`) + `Readability4J`.
+  - `NanoBlockFilter`: Optional non-blocking foreground cleanup via ML Kit `genai-prompt:1.0.0-beta5` (on-device Gemini Nano via AICore on supported devices such as Pixel 11 Pro) with automatic silent fallback.
 - **Lookahead Audio & MediaSession**:
   - `SentenceSplitter`: `BreakIterator.getSentenceInstance()` segmenting blocks into `SentenceSegment`s with global character offsets.
-  - `TtsLookaheadEngine` + `LookaheadBufferModel`: `synthesizeToFile` PCM streaming directly into `AudioTrack`, RIFF/WAVE tail recovery, `onRangeStart` `(frame, start, end)` vs `(start, end, frame)` normalization for word highlighting, and **15s low / 45s high watermark** buffering with retained played audio window.
-  - `ReaderPlaybackService`: `foregroundServiceType="mediaPlayback"` service exposing `MediaSessionCompat` (`DURATION = 100L`, `position = 0..100`, `speed = 0.0f`), 500 ms debounced seek, `Prev`/`Next` sentence, `±15s` custom actions, and `AudioFocus` handling.
+  - `TtsLookaheadEngine` + `LookaheadBufferModel`: `synthesizeToFile` PCM streaming directly into `AudioTrack` (`MODE_STREAM`), RIFF/WAVE tail recovery, `onRangeStart` `(frame, start, end)` vs `(start, end, frame)` normalization for word highlighting, and **15s low / 45s high watermark** buffering with retained played audio window.
+  - `ReaderPlaybackService`: `foregroundServiceType="mediaPlayback"` service exposing framework `android.media.session.MediaSession` (`DURATION = 100L`, `position = 0..100`, `speed = 0.0f`), 500 ms debounced seek, `Prev`/`Next` sentence, `±15s` custom actions, and `AudioFocus` handling.
 
 ## Toolchain & SDK
 
@@ -20,7 +28,8 @@ An Android Reading Mode & Lookahead System Text-to-Speech reader built with Mate
 - **Android Gradle Plugin**: `9.5.3` (AGP built-in Kotlin; `org.jetbrains.kotlin.android` is not applied)
 - **Kotlin / Compose Compiler**: `2.5.0` (`org.jetbrains.kotlin.plugin.compose`)
 - **Android SDK**: `compileSdk = 37` (`compileSdkMinor = 1`, `platforms;android-37.1`), `targetSdk = 37`, `minSdk = 30`
-- **Compose & AndroidX**: `androidx.compose:compose-bom:2026.12.00`, `androidx.core:core-ktx:1.19.1`, `androidx.lifecycle:lifecycle-runtime-ktx:2.11.1`, `androidx.activity:activity-compose:1.13.0`, `kotlinx-coroutines-android:1.11.0`, `androidx.media:media:1.8.0`
+- **Compose & AndroidX**: `androidx.compose:compose-bom:2026.12.00`, `androidx.core:core-ktx:1.19.1`, `androidx.lifecycle:lifecycle-runtime-ktx:2.11.1`, `androidx.activity:activity-compose:1.13.0`, `kotlinx-coroutines-android:1.11.0`
+- **Extraction & ML Kit**: `okhttp:5.5.1`, `readability4j:1.0.8`, `jsoup:1.24.1`, `com.google.mlkit:text-recognition:16.0.1`, `com.google.mlkit:genai-prompt:1.0.0-beta5`
 
 ## Build & Verify
 

@@ -9,6 +9,8 @@ See `README.md` for the overview, build commands, and setup. This file records n
 
 ## 2. Accessibility Extraction & Single-Viewport OCR Invariants
 - `AccessibilityTreeDistiller` is pure Kotlin with zero `android.*` imports so all three passes (prune/collapse/merge, candidate scoring, extraction/dedup) remain fast JVM-testable.
+- Keep `typeViewSelected|typeViewScrolled|typeAnnouncement|typeWindowStateChanged|typeWindowContentChanged` in `res/xml/reader_accessibility_service.xml` so Chromium activates `kAXModeComplete` and `AccessibilityNodeSnapshotter` receives `AccessibilityNodeInfo.chromeRole`, `cssDisplay`, `targetUrl`, and `unclippedTop`/`unclippedBottom` extras.
+- `ShareUrlExtractor.parseHtmlToDocument` runs Jsoup `preCleanDocument` before `Readability4J` and evaluates `selectBestContentRoot` against `<article>` / `<main>` / `[role=article]` before pruning terminal sections/carousels.
 - Never hijack scrolling (`ACTION_SCROLL_FORWARD`) to scrape multi-page content. Triggered captures inspect `rootInActiveWindow` + `windows` once, and fall back to **single-viewport** `takeScreenshotOfWindow` (API 34+) or `takeScreenshot` (API 30+) + ML Kit OCR **only** when accessible prose is `< 80` chars.
 - Respect Android's `333 ms` `takeScreenshot` cooldown (`ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT`) and handle `ERROR_TAKE_SCREENSHOT_SECURE_WINDOW` (`FLAG_SECURE`) cleanly.
 

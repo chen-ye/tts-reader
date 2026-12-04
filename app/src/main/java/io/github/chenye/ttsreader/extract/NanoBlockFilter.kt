@@ -22,15 +22,15 @@ sealed interface NanoFilterOutcome {
 object NanoBlockFilter {
 
     private const val MAX_CHUNK_CHARS = 8_500 // Safely under ~3,000 Gemini Nano tokens
-    private const val MAX_OUTPUT_TOKENS = 512
+    private const val MAX_OUTPUT_TOKENS = 256
 
     private val systemPrompt = SystemInstruction(
         "You clean extracted reading articles. Given numbered text blocks [id] text, " +
-            "output ONLY a JSON array of the integer IDs to KEEP for continuous spoken reading. " +
-            "Keep the title, section headings, and article body paragraphs. " +
+            "output ONLY a JSON array of the integer IDs to DROP (boilerplate only). " +
             "Drop cookie banners, navigation menus, subscribe prompts, related-article teasers, " +
             "social share bars, author bio footers, and ad labels. " +
-            "Example output: [0, 1, 2, 4]",
+            "Keep the title, section headings, and all article body paragraphs. " +
+            "Output [] if all blocks should be kept. Example output: [3, 7]",
     )
 
     suspend fun filterBlocks(blocks: List<ExtractedBlock>): NanoFilterOutcome = withContext(Dispatchers.Default) {
@@ -66,7 +66,7 @@ object NanoBlockFilter {
             }
 
             val chunks = chunkBlocksForPrompt(blocks, MAX_CHUNK_CHARS)
-            val keptIds = linkedSetOf<Int>()
+            val droppedIds = linkedSetOf<Int>()
 
             for (chunk in chunks) {
                 val promptText = formatPromptChunk(chunk)
@@ -81,19 +81,27 @@ object NanoBlockFilter {
                 val response = model.generateContent(request)
                 val rawText = response.candidates.firstOrNull()?.text.orEmpty()
                 val validIds = chunk.map { it.id }.toSet()
-                val parsed = parseKeptIds(rawText, validIds)
-                if (parsed == null) {
-                    // If a chunk returns unusable/empty output (e.g., safety filter), keep that chunk deterministically
-                    keptIds.addAll(validIds)
-                } else {
-                    keptIds.addAll(parsed)
+                val parsedDrops = parseDropIds(rawText, validIds)
+                if (parsedDrops != null) {
+                    // Per-chunk sanity check: never drop > 75% of chars in a multi-block chunk
+                    val chunkChars = chunk.sumOf { it.text.length }.coerceAtLeast(1)
+                    val chunkDropChars = chunk.filter { it.id in parsedDrops }.sumOf { it.text.length }
+                    if (chunk.size < 4 || chunkDropChars <= chunkChars * 0.75) {
+                        droppedIds.addAll(parsedDrops)
+                    }
                 }
             }
 
+            val allIds = blocks.map { it.id }.toCollection(linkedSetOf())
+            val keptIds = allIds - droppedIds
             val keptCharCount = blocks.filter { it.id in keptIds }.sumOf { it.text.length }
             val totalCharCount = blocks.sumOf { it.text.length }.coerceAtLeast(1)
-            // Guard against catastrophic over-pruning by the model
-            if (keptIds.isEmpty() || (totalCharCount >= 200 && keptCharCount < totalCharCount * 0.20)) {
+
+            // Tightened sanity bounds against over-pruning
+            if (keptIds.isEmpty() ||
+                (totalCharCount >= 200 && keptCharCount < totalCharCount * 0.35) ||
+                (blocks.size >= 5 && droppedIds.size > blocks.size * 0.70)
+            ) {
                 return@withContext NanoFilterOutcome.Fallback("Over-pruned safety fallback")
             }
 
@@ -136,7 +144,7 @@ object NanoBlockFilter {
 
     internal fun formatPromptChunk(blocks: List<ExtractedBlock>): String {
         return buildString {
-            appendLine("Select block IDs to KEEP as a JSON array of integers:")
+            appendLine("Output ONLY a JSON array of boilerplate block IDs to DROP (or [] to keep all):")
             for (block in blocks) {
                 val prefix = if (block.isHeading) "[${block.id}] (H) " else "[${block.id}] "
                 append(prefix)
@@ -145,19 +153,19 @@ object NanoBlockFilter {
         }
     }
 
-    internal fun parseKeptIds(
+    internal fun parseDropIds(
         responseText: String,
         validIds: Set<Int>,
     ): Set<Int>? {
         if (responseText.isBlank()) return null
-        val arrayMatch = Regex("\\[([0-9,\\s]+)]").find(responseText)
-        val targetSlice = arrayMatch?.groupValues?.get(1) ?: responseText
-        val parsed = Regex("\\b\\d+\\b")
-            .findAll(targetSlice)
+        val arrayMatch = Regex("\\[([0-9,\\s]*)]").find(responseText) ?: return null
+        val inner = arrayMatch.groupValues[1].trim()
+        if (inner.isEmpty()) return emptySet()
+        return Regex("\\b\\d+\\b")
+            .findAll(inner)
             .mapNotNull { it.value.toIntOrNull() }
             .filter { it in validIds }
             .toSet()
-        return if (parsed.isEmpty()) null else parsed
     }
 
     private const val TAG = "NanoBlockFilter"

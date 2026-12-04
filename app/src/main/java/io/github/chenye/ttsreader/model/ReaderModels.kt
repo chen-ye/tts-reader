@@ -26,6 +26,7 @@ data class ExtractedDocument(
     val extractionMethod: ExtractionMethod,
     val blocks: List<ExtractedBlock>,
     val statusNotice: String? = null,
+    val collapsedSectionsDetected: Boolean = false,
 ) {
     val totalChars: Int
         get() = blocks.sumOf { it.text.length }

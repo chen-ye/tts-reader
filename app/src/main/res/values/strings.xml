@@ -4,6 +4,7 @@
     <string name="accessibility_service_label">TTS Reader Capture</string>
     <string name="accessibility_service_description">Reads the active screen article aloud when you tap the Accessibility button or Quick Settings tile. Extracts on-screen text locally without scrolling or tracking.</string>
     <string name="tile_label">Read Screen</string>
+    <string name="reading_screen_overlay">Reading screen…</string>
     <string name="playback_channel_name">Reading Playback</string>
     <string name="playback_channel_description">Controls for active article text-to-speech playback</string>
 </resources>

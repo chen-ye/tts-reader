@@ -1,7 +1,8 @@
 package io.github.chenye.ttsreader.ui
 
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -12,11 +13,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -25,24 +28,44 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import io.github.chenye.ttsreader.R
 import io.github.chenye.ttsreader.model.ExtractedBlock
 import io.github.chenye.ttsreader.model.ExtractedDocument
 import io.github.chenye.ttsreader.model.SentenceSegment
+import java.net.URI
+import kotlin.math.roundToInt
 
 private data class BlockRenderItem(
     val block: ExtractedBlock,
     val sentences: List<SentenceSegment>,
+)
+
+private data class SentenceSpan(
+    val sentenceIndex: Int,
+    val start: Int,
+    val end: Int,
+)
+
+private data class ParagraphAnnotated(
+    val text: AnnotatedString,
+    val spans: List<SentenceSpan>,
 )
 
 @Composable
@@ -65,7 +88,7 @@ fun ReaderDocumentView(
 ) {
     val listState = rememberLazyListState()
 
-    val blockItems = remember(document, segments) {
+    val allBlockItems = remember(document, segments) {
         if (document == null) {
             emptyList()
         } else {
@@ -77,108 +100,232 @@ fun ReaderDocumentView(
         }
     }
 
-    val activeBlockListIndex = remember(blockItems, activeSentenceIndex) {
-        blockItems.indexOfFirst { item ->
+    val headerTitleItem = remember(document, allBlockItems) {
+        if (document == null) {
+            null
+        } else {
+            allBlockItems.firstOrNull { item ->
+                item.block.isHeading && item.block.text.equals(document.title, ignoreCase = true)
+            }
+        }
+    }
+
+    val bodyBlockItems = remember(allBlockItems, headerTitleItem) {
+        if (headerTitleItem != null) {
+            allBlockItems.filterNot { it === headerTitleItem }
+        } else {
+            allBlockItems
+        }
+    }
+
+    val activeBodyIndex = remember(bodyBlockItems, activeSentenceIndex) {
+        bodyBlockItems.indexOfFirst { item ->
             item.sentences.any { it.index == activeSentenceIndex }
         }
     }
 
-    LaunchedEffect(activeBlockListIndex) {
-        if (activeBlockListIndex >= 0) {
-            // +1 accounts for header item at index 0
-            listState.animateScrollToItem((activeBlockListIndex + 1).coerceAtLeast(0))
+    LaunchedEffect(activeBodyIndex, activeSentenceIndex, headerTitleItem) {
+        if (activeSentenceIndex <= 0) {
+            listState.animateScrollToItem(0)
+        } else if (headerTitleItem != null && headerTitleItem.sentences.any { it.index == activeSentenceIndex }) {
+            listState.animateScrollToItem(0)
+        } else if (activeBodyIndex >= 0) {
+            // +1 accounts for editorial header item at index 0
+            listState.animateScrollToItem((activeBodyIndex + 1).coerceAtLeast(0))
         }
     }
+
+    val wordCount = remember(document) {
+        document?.blocks?.sumOf { block ->
+            block.text.trim().split(Regex("\\s+")).count { it.isNotEmpty() }
+        } ?: 0
+    }
+    val readMinutes = remember(wordCount) {
+        if (wordCount <= 0) 0 else (wordCount / 220.0).roundToInt().coerceAtLeast(1)
+    }
+    val displayDomain = remember(document) {
+        val urlHost = document?.sourceUrl?.let { raw ->
+            runCatching { URI(raw).host?.removePrefix("www.")?.takeIf { it.isNotBlank() } }.getOrNull()
+        }
+        urlHost ?: document?.sourceLabel.orEmpty()
+    }
+
+    val activeSentenceTint = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.34f)
+    val activeWordBg = MaterialTheme.colorScheme.primaryContainer
+    val activeWordInk = MaterialTheme.colorScheme.onPrimaryContainer
 
     LazyColumn(
         state = listState,
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        contentPadding = PaddingValues(top = 8.dp, bottom = 28.dp),
     ) {
         item(key = "setup_and_header") {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                SetupBanner(
-                    accessibilityEnabled = accessibilityEnabled,
-                    accessibilityConnected = accessibilityConnected,
-                    tileAddedHint = tileAddedHint,
-                    onOpenAccessibilitySettings = onOpenAccessibilitySettings,
-                    onRequestAddTile = onRequestAddTile,
-                )
+            Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.TopCenter,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 680.dp)
+                        .fillMaxWidth()
+                        .padding(horizontal = 22.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (document == null) {
+                        SetupBanner(
+                            accessibilityEnabled = accessibilityEnabled,
+                            accessibilityConnected = accessibilityConnected,
+                            tileAddedHint = tileAddedHint,
+                            onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                            onRequestAddTile = onRequestAddTile,
+                        )
+                    }
 
-                if (!statusNotice.isNullOrBlank()) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                    if (!statusNotice.isNullOrBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_warning_amber),
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Text(
-                                text = statusNotice,
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.weight(1f),
-                            )
-                            IconButton(
-                                onClick = onDismissNotice,
-                                modifier = Modifier.size(48.dp),
+                            Row(
+                                modifier = Modifier.padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Icon(
-                                    painter = painterResource(R.drawable.ic_close),
-                                    contentDescription = "Dismiss notice",
+                                    painter = painterResource(R.drawable.ic_warning_amber),
+                                    contentDescription = null,
                                     modifier = Modifier.size(18.dp),
                                 )
+                                Text(
+                                    text = statusNotice,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                IconButton(
+                                    onClick = onDismissNotice,
+                                    modifier = Modifier.size(48.dp),
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_close),
+                                        contentDescription = "Dismiss notice",
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
                             }
                         }
                     }
-                }
 
-                if (document != null) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
+                    if (document != null) {
                         Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp, bottom = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Surface(
-                                    color = MaterialTheme.colorScheme.secondaryContainer,
-                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                     shape = RoundedCornerShape(50),
                                 ) {
                                     Text(
                                         text = document.extractionMethod.label,
                                         style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.SemiBold,
+                                        fontWeight = FontWeight.Medium,
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                                     )
                                 }
-                                Text(
-                                    text = document.sourceLabel,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+
+                                val metaText = buildString {
+                                    if (displayDomain.isNotBlank()) {
+                                        append(displayDomain)
+                                    }
+                                    if (readMinutes > 0) {
+                                        if (isNotEmpty()) append(" • ")
+                                        append("$readMinutes min read")
+                                    }
+                                    if (wordCount > 0) {
+                                        if (isNotEmpty()) append(" • ")
+                                        append("$wordCount words")
+                                    }
+                                }
+                                if (metaText.isNotBlank()) {
+                                    Text(
+                                        text = metaText,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
+
+                            val titleSentences = headerTitleItem?.sentences.orEmpty()
+                            val isTitleActive = titleSentences.any { it.index == activeSentenceIndex }
+                            val titleWordRange = if (isTitleActive) activeWordRange else null
+                            val titleAnnotated = remember(
+                                document.title,
+                                titleSentences,
+                                activeSentenceIndex,
+                                titleWordRange,
+                                activeSentenceTint,
+                                activeWordBg,
+                                activeWordInk,
+                            ) {
+                                if (titleSentences.isEmpty()) {
+                                    ParagraphAnnotated(
+                                        text = buildAnnotatedString { append(document.title) },
+                                        spans = emptyList(),
+                                    )
+                                } else {
+                                    buildParagraphAnnotated(
+                                        sentences = titleSentences,
+                                        activeSentenceIndex = activeSentenceIndex,
+                                        activeWordRange = titleWordRange,
+                                        sentenceTint = activeSentenceTint,
+                                        wordHighlightBg = activeWordBg,
+                                        wordHighlightInk = activeWordInk,
+                                    )
+                                }
+                            }
+
+                            var titleLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
                             Text(
-                                text = document.title,
-                                style = MaterialTheme.typography.headlineSmall,
-                                fontWeight = FontWeight.SemiBold,
+                                text = titleAnnotated.text,
+                                style = MaterialTheme.typography.headlineSmall.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    lineHeight = 32.sp,
+                                ),
                                 color = MaterialTheme.colorScheme.onSurface,
+                                onTextLayout = { titleLayout = it },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .pointerInput(titleAnnotated.spans, segments) {
+                                        detectTapGestures { offset ->
+                                            val layout = titleLayout
+                                            val spans = titleAnnotated.spans
+                                            if (layout != null && spans.isNotEmpty()) {
+                                                val charOffset = layout.getOffsetForPosition(offset)
+                                                val hit = findSentenceAtOffset(spans, charOffset)
+                                                if (hit != null) {
+                                                    onSentenceClick(hit.sentenceIndex)
+                                                    return@detectTapGestures
+                                                }
+                                            }
+                                            if (segments.isNotEmpty()) {
+                                                onSentenceClick(0)
+                                            }
+                                        }
+                                    },
+                            )
+
+                            HorizontalDivider(
+                                modifier = Modifier.padding(top = 6.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
                             )
                         }
                     }
@@ -186,52 +333,60 @@ fun ReaderDocumentView(
             }
         }
 
-        if (document == null || blockItems.isEmpty()) {
+        if (document == null || allBlockItems.isEmpty()) {
             item(key = "empty_state") {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    shape = RoundedCornerShape(20.dp),
+                Box(
                     modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.TopCenter,
                 ) {
-                    Column(
-                        modifier = Modifier.padding(24.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        shape = RoundedCornerShape(20.dp),
+                        modifier = Modifier
+                            .widthIn(max = 680.dp)
+                            .fillMaxWidth()
+                            .padding(horizontal = 22.dp, vertical = 8.dp),
                     ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_article),
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(36.dp),
-                        )
-                        Text(
-                            text = "Quiet Reading Mode",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = "Share any article link from your browser, capture any screen via the Accessibility button or Quick Settings tile, or load a sample article below.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.fillMaxWidth(),
+                        Column(
+                            modifier = Modifier.padding(24.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
                         ) {
-                            Button(
-                                onClick = onLoadSampleArticle,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp),
+                            Icon(
+                                painter = painterResource(R.drawable.ic_article),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(34.dp),
+                            )
+                            Text(
+                                text = "Quiet Reading Mode",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "Share any article link from your browser, capture any screen via the Accessibility button or Quick Settings tile, or load a sample article below.",
+                                style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Text("Sample Article")
-                            }
-                            OutlinedButton(
-                                onClick = onOpenPasteDialog,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp),
-                            ) {
-                                Text("Paste Text / URL")
+                                Button(
+                                    onClick = onLoadSampleArticle,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp),
+                                ) {
+                                    Text("Sample Article")
+                                }
+                                OutlinedButton(
+                                    onClick = onOpenPasteDialog,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp),
+                                ) {
+                                    Text("Paste Text / URL")
+                                }
                             }
                         }
                     }
@@ -239,90 +394,168 @@ fun ReaderDocumentView(
             }
         } else {
             itemsIndexed(
-                items = blockItems,
+                items = bodyBlockItems,
                 key = { _, item -> "block_${item.block.id}" },
-            ) { _, item ->
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.fillMaxWidth(),
+            ) { index, item ->
+                val isBlockActive = item.sentences.any { it.index == activeSentenceIndex }
+                val blockWordRange = if (isBlockActive) activeWordRange else null
+
+                val paragraphAnnotated = remember(
+                    item,
+                    activeSentenceIndex,
+                    blockWordRange,
+                    activeSentenceTint,
+                    activeWordBg,
+                    activeWordInk,
                 ) {
-                    for (sentence in item.sentences) {
-                        val isActive = sentence.index == activeSentenceIndex
-                        val rowContainerColor = if (isActive) {
-                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainerLowest
-                        }
+                    buildParagraphAnnotated(
+                        sentences = item.sentences,
+                        activeSentenceIndex = if (isBlockActive) activeSentenceIndex else -1,
+                        activeWordRange = blockWordRange,
+                        sentenceTint = activeSentenceTint,
+                        wordHighlightBg = activeWordBg,
+                        wordHighlightInk = activeWordInk,
+                    )
+                }
 
-                        Surface(
-                            color = rowContainerColor,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable { onSentenceClick(sentence.index) }
-                                .heightIn(min = 48.dp),
-                        ) {
-                            val wordRange = if (isActive) activeWordRange else null
-                            val annotated = buildHighlightedSentenceText(
-                                text = sentence.text,
-                                activeWordRange = wordRange,
-                                highlightContainer = MaterialTheme.colorScheme.primaryContainer,
-                                highlightInk = MaterialTheme.colorScheme.onPrimaryContainer,
-                            )
+                var textLayoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
 
-                            val textStyle = if (item.block.isHeading) {
-                                MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
-                            } else {
-                                MaterialTheme.typography.bodyLarge
-                            }
+                val textStyle = if (item.block.isHeading) {
+                    MaterialTheme.typography.titleMedium.copy(
+                        fontSize = 19.sp,
+                        lineHeight = 28.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                } else {
+                    MaterialTheme.typography.bodyLarge.copy(
+                        fontSize = 17.sp,
+                        lineHeight = 27.2.sp, // 1.6x line height for calm editorial reading
+                        letterSpacing = 0.1.sp,
+                    )
+                }
 
-                            Text(
-                                text = annotated,
-                                style = textStyle,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                            )
-                        }
-                    }
+                val topSpacing = when {
+                    index == 0 -> 14.dp
+                    item.block.isHeading -> 24.dp
+                    else -> 16.dp
+                }
+
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.TopCenter,
+                ) {
+                    Text(
+                        text = paragraphAnnotated.text,
+                        style = textStyle,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        onTextLayout = { textLayoutResult = it },
+                        modifier = Modifier
+                            .widthIn(max = 680.dp)
+                            .fillMaxWidth()
+                            .padding(start = 22.dp, end = 22.dp, top = topSpacing)
+                            .pointerInput(paragraphAnnotated.spans) {
+                                detectTapGestures { offset ->
+                                    val layout = textLayoutResult ?: return@detectTapGestures
+                                    val charOffset = layout.getOffsetForPosition(offset)
+                                    val hit = findSentenceAtOffset(paragraphAnnotated.spans, charOffset)
+                                    if (hit != null) {
+                                        onSentenceClick(hit.sentenceIndex)
+                                    }
+                                }
+                            },
+                    )
                 }
             }
 
             item(key = "bottom_spacer") {
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(20.dp))
             }
         }
     }
 }
 
-@Composable
-private fun buildHighlightedSentenceText(
-    text: String,
+private fun buildParagraphAnnotated(
+    sentences: List<SentenceSegment>,
+    activeSentenceIndex: Int,
     activeWordRange: IntRange?,
-    highlightContainer: androidx.compose.ui.graphics.Color,
-    highlightInk: androidx.compose.ui.graphics.Color,
-) = remember(text, activeWordRange, highlightContainer, highlightInk) {
-    if (activeWordRange == null ||
-        activeWordRange.first < 0 ||
-        activeWordRange.last >= text.length ||
-        activeWordRange.first > activeWordRange.last
-    ) {
-        buildAnnotatedString { append(text) }
-    } else {
-        val start = activeWordRange.first.coerceIn(0, text.length)
-        val end = (activeWordRange.last + 1).coerceIn(start, text.length)
-        buildAnnotatedString {
-            if (start > 0) append(text.substring(0, start))
-            withStyle(
-                SpanStyle(
-                    background = highlightContainer,
-                    color = highlightInk,
-                    fontWeight = FontWeight.SemiBold,
-                ),
-            ) {
-                append(text.substring(start, end))
+    sentenceTint: Color,
+    wordHighlightBg: Color,
+    wordHighlightInk: Color,
+): ParagraphAnnotated {
+    val spans = ArrayList<SentenceSpan>(sentences.size)
+    val annotated = buildAnnotatedString {
+        var cursor = 0
+        for ((idx, sentence) in sentences.withIndex()) {
+            if (idx > 0) {
+                append(' ')
+                cursor += 1
             }
-            if (end < text.length) append(text.substring(end))
+            val start = cursor
+            val end = start + sentence.text.length
+            spans += SentenceSpan(
+                sentenceIndex = sentence.index,
+                start = start,
+                end = end,
+            )
+
+            val isActiveSentence = sentence.index == activeSentenceIndex
+            val validWord = if (isActiveSentence &&
+                activeWordRange != null &&
+                activeWordRange.first >= 0 &&
+                activeWordRange.last < sentence.text.length &&
+                activeWordRange.first <= activeWordRange.last
+            ) {
+                activeWordRange
+            } else {
+                null
+            }
+
+            if (!isActiveSentence) {
+                append(sentence.text)
+            } else if (validWord == null) {
+                withStyle(SpanStyle(background = sentenceTint)) {
+                    append(sentence.text)
+                }
+            } else {
+                val wStart = validWord.first.coerceIn(0, sentence.text.length)
+                val wEnd = (validWord.last + 1).coerceIn(wStart, sentence.text.length)
+                if (wStart > 0) {
+                    withStyle(SpanStyle(background = sentenceTint)) {
+                        append(sentence.text.substring(0, wStart))
+                    }
+                }
+                withStyle(
+                    SpanStyle(
+                        background = wordHighlightBg,
+                        color = wordHighlightInk,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                ) {
+                    append(sentence.text.substring(wStart, wEnd))
+                }
+                if (wEnd < sentence.text.length) {
+                    withStyle(SpanStyle(background = sentenceTint)) {
+                        append(sentence.text.substring(wEnd))
+                    }
+                }
+            }
+            cursor = end
         }
     }
+    return ParagraphAnnotated(text = annotated, spans = spans)
+}
+
+private fun findSentenceAtOffset(
+    spans: List<SentenceSpan>,
+    charOffset: Int,
+): SentenceSpan? {
+    if (spans.isEmpty()) return null
+    return spans.firstOrNull { charOffset in it.start..it.end }
+        ?: spans.minByOrNull { span ->
+            when {
+                charOffset < span.start -> span.start - charOffset
+                charOffset > span.end -> charOffset - span.end
+                else -> 0
+            }
+        }
 }

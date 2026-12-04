@@ -77,9 +77,14 @@ class SentenceSplitterAndNanoTest {
         assertTrue(chunks.size >= 3)
         assertEquals(blocks.size, chunks.sumOf { it.size })
 
-        val valid = setOf(0, 1, 2, 3)
-        assertEquals(setOf(0, 2, 3), NanoBlockFilter.parseKeptIds("Here is the list: [0, 2, 3, 99]", valid))
-        assertNull(NanoBlockFilter.parseKeptIds("No valid numbers here", valid))
+        val valid = setOf(0, 1, 2, 3, 4, 5)
+        assertEquals(setOf(1, 4), NanoBlockFilter.parseDropIds("Boilerplate blocks: [1, 4, 99]", valid))
+        assertEquals(emptySet<Int>(), NanoBlockFilter.parseDropIds("[]", valid))
+        assertNull(NanoBlockFilter.parseDropIds("No JSON array returned", valid))
+
+        val dropped = NanoBlockFilter.parseDropIds("[1, 4]", valid)!!
+        val keptTail = valid - dropped
+        assertEquals(setOf(0, 2, 3, 5), keptTail)
     }
 
     @Test

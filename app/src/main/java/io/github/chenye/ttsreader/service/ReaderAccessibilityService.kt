@@ -4,15 +4,29 @@ import android.accessibilityservice.AccessibilityButtonController
 import android.accessibilityservice.AccessibilityService
 import android.content.ComponentName
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.SystemClock
 import android.service.quicksettings.TileService
 import android.util.Log
+import android.util.TypedValue
 import android.view.Display
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import io.github.chenye.ttsreader.R
 import io.github.chenye.ttsreader.extract.AccessibilityTreeDistiller
 import io.github.chenye.ttsreader.extract.ScreenOcrExtractor
+import io.github.chenye.ttsreader.extract.SentenceSplitter
 import io.github.chenye.ttsreader.model.DocumentRepository
 import io.github.chenye.ttsreader.model.ExtractedBlock
 import io.github.chenye.ttsreader.model.ExtractedDocument
@@ -29,6 +43,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
@@ -37,12 +52,13 @@ class ReaderAccessibilityService : AccessibilityService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val captureInProgress = AtomicBoolean(false)
     private var lastScreenshotAtMs = 0L
+    private var loadingOverlayView: View? = null
 
     private var buttonCallback: AccessibilityButtonController.AccessibilityButtonCallback? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        instance = this
+        instanceRef = WeakReference(this)
         _isRunning.value = true
         requestTileRefresh()
 
@@ -62,16 +78,17 @@ class ReaderAccessibilityService : AccessibilityService() {
     override fun onInterrupt() = Unit
 
     override fun onDestroy() {
+        hideLoadingOverlay()
         buttonCallback?.let { cb ->
             runCatching {
                 accessibilityButtonController.unregisterAccessibilityButtonCallback(cb)
             }.let { }
         }
         buttonCallback = null
-        if (instance === this) {
-            instance = null
+        if (instanceRef?.get() === this) {
+            instanceRef = null
+            _isRunning.value = false
         }
-        _isRunning.value = false
         requestTileRefresh()
         serviceScope.cancel()
         super.onDestroy()
@@ -91,6 +108,9 @@ class ReaderAccessibilityService : AccessibilityService() {
                     delay(450L)
                 }
 
+                showLoadingOverlay()
+
+                val extractStartNs = System.nanoTime()
                 val snapshot = AccessibilityNodeSnapshotter.capture(this@ReaderAccessibilityService)
                 val distilled = AccessibilityTreeDistiller.distill(
                     roots = snapshot.roots,
@@ -103,17 +123,24 @@ class ReaderAccessibilityService : AccessibilityService() {
                     val doc = ExtractedDocument(
                         title = distilled.title ?: friendlySourceName(snapshot.sourcePackage),
                         sourceLabel = friendlySourceName(snapshot.sourcePackage),
+                        sourceUrl = snapshot.browserUrl,
                         extractionMethod = ExtractionMethod.ACCESSIBILITY_TREE,
                         blocks = distilled.blocks,
+                        collapsedSectionsDetected = distilled.collapsedSectionsDetected,
                     )
+                    logExtractTelemetry(doc, extractStartNs)
                     DocumentRepository.publishDocument(
                         document = doc,
                         aiCleanEnabled = prefs.aiCleanEnabled,
                         autoPlay = prefs.autoPlayOnCapture,
                     )
+                    hideLoadingOverlay()
                     openReaderForeground()
                     return@launch
                 }
+
+                // Hide overlay before screenshot OCR fallback so DEFAULT_DISPLAY never captures our loading pill
+                hideLoadingOverlay()
 
                 // Single-viewport screenshot + ML Kit OCR fallback (no scroll hijacking)
                 val ocrOutcome = captureSingleViewportOcr(snapshot.activeWindowId)
@@ -125,9 +152,11 @@ class ReaderAccessibilityService : AccessibilityService() {
                         val doc = ExtractedDocument(
                             title = title,
                             sourceLabel = friendlySourceName(snapshot.sourcePackage),
+                            sourceUrl = snapshot.browserUrl,
                             extractionMethod = ExtractionMethod.SCREEN_OCR,
                             blocks = ocrOutcome.blocks,
                         )
+                        logExtractTelemetry(doc, extractStartNs)
                         DocumentRepository.publishDocument(
                             document = doc,
                             aiCleanEnabled = prefs.aiCleanEnabled,
@@ -148,10 +177,13 @@ class ReaderAccessibilityService : AccessibilityService() {
                         val doc = ExtractedDocument(
                             title = distilled.title ?: friendlySourceName(snapshot.sourcePackage),
                             sourceLabel = friendlySourceName(snapshot.sourcePackage),
+                            sourceUrl = snapshot.browserUrl,
                             extractionMethod = ExtractionMethod.ACCESSIBILITY_TREE,
                             blocks = fallbackBlocks,
                             statusNotice = ocrOutcome.notice,
+                            collapsedSectionsDetected = distilled.collapsedSectionsDetected,
                         )
+                        logExtractTelemetry(doc, extractStartNs)
                         DocumentRepository.publishDocument(
                             document = doc,
                             aiCleanEnabled = prefs.aiCleanEnabled,
@@ -161,14 +193,107 @@ class ReaderAccessibilityService : AccessibilityService() {
                         openReaderForeground()
                     }
                 }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                hideLoadingOverlay()
+                throw ce
             } catch (t: Throwable) {
                 Log.w(TAG, "Capture failed: ${t.message}", t)
+                hideLoadingOverlay()
                 DocumentRepository.publishNotice("Screen capture failed: ${t.message ?: "Unknown error"}")
                 openReaderForeground()
             } finally {
+                hideLoadingOverlay()
                 captureInProgress.set(false)
             }
         }
+    }
+
+    private fun showLoadingOverlay() {
+        if (loadingOverlayView != null) return
+        val windowManager = getSystemService(WindowManager::class.java) ?: return
+        val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+
+        val pillColor = if (isNight) 0xEE1B211F.toInt() else 0xF2EFF5F2.toInt()
+        val textColor = if (isNight) 0xFFDEE4E1.toInt() else 0xFF171D1B.toInt()
+        val strokeColor = if (isNight) 0x4486D6C6 else 0x440E6B5E
+
+        val container = FrameLayout(this).apply {
+            setBackgroundColor(Color.argb(64, 0, 0, 0))
+        }
+
+        val pill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            val padH = dpToPx(18)
+            val padV = dpToPx(12)
+            setPadding(padH, padV, padH, padV)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpToPx(28).toFloat()
+                setColor(pillColor)
+                setStroke(dpToPx(1), strokeColor)
+            }
+            elevation = dpToPx(6).toFloat()
+        }
+
+        val spinner = ProgressBar(this, null, android.R.attr.progressBarStyleSmall).apply {
+            isIndeterminate = true
+        }
+        val spinnerLp = LinearLayout.LayoutParams(dpToPx(20), dpToPx(20)).apply {
+            marginEnd = dpToPx(12)
+        }
+        pill.addView(spinner, spinnerLp)
+
+        val label = TextView(this).apply {
+            setText(R.string.reading_screen_overlay)
+            setTextColor(textColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        }
+        pill.addView(label)
+
+        val pillLp = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+        ).apply {
+            bottomMargin = dpToPx(72)
+        }
+        container.addView(pill, pillLp)
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        )
+
+        runCatching {
+            windowManager.addView(container, params)
+            loadingOverlayView = container
+        }.let { }
+    }
+
+    private fun hideLoadingOverlay() {
+        val view = loadingOverlayView ?: return
+        loadingOverlayView = null
+        val windowManager = getSystemService(WindowManager::class.java) ?: return
+        runCatching {
+            windowManager.removeViewImmediate(view)
+        }.onFailure {
+            runCatching { windowManager.removeView(view) }.let { }
+        }
+    }
+
+    private fun dpToPx(dp: Int): Int {
+        return TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            dp.toFloat(),
+            resources.displayMetrics,
+        ).toInt()
     }
 
     private sealed interface OcrCaptureOutcome {
@@ -271,6 +396,7 @@ class ReaderAccessibilityService : AccessibilityService() {
                     Intent.FLAG_ACTIVITY_SINGLE_TOP or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP,
             )
+            putExtra(ReaderActivity.EXTRA_OPEN_AS_SHEET, true)
         }
         startActivity(intent)
     }
@@ -284,26 +410,48 @@ class ReaderAccessibilityService : AccessibilityService() {
         }.let { }
     }
 
+    private fun logExtractTelemetry(doc: ExtractedDocument, startNs: Long) {
+        val durationMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+        val sentences = SentenceSplitter.splitBlocks(doc.blocks).size
+        val words = doc.blocks.sumOf { block ->
+            block.text.trim().split(Regex("\\s+")).count { it.isNotEmpty() }
+        }
+        runCatching {
+            Log.d(
+                EXTRACT_TAG,
+                "method=${doc.extractionMethod.name} durationMs=$durationMs blocks=${doc.blocks.size} sentences=$sentences words=$words collapsed=${doc.collapsedSectionsDetected}",
+            )
+        }.let { }
+    }
+
     private fun friendlySourceName(pkg: String): String {
         if (pkg.isBlank()) return "Screen Capture"
-        return pkg.substringAfterLast('.')
-            .replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
-            .ifBlank { pkg }
+        return when (pkg) {
+            "com.android.chrome", "com.chrome.beta", "com.chrome.dev", "com.chrome.canary" -> "Chrome"
+            "org.mozilla.fenix", "org.mozilla.firefox" -> "Firefox"
+            "com.sec.android.app.sbrowser" -> "Samsung Internet"
+            "com.microsoft.emmx" -> "Edge"
+            "com.brave.browser" -> "Brave"
+            else -> pkg.substringAfterLast('.')
+                .replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+                .ifBlank { pkg }
+        }
     }
 
     companion object {
         private const val TAG = "ReaderA11yService"
+        private const val EXTRACT_TAG = "ReaderExtract"
         private const val MIN_ACCESSIBLE_PROSE_CHARS = 80
         private const val SCREENSHOT_COOLDOWN_MS = 333L
 
         @Volatile
-        private var instance: ReaderAccessibilityService? = null
+        private var instanceRef: WeakReference<ReaderAccessibilityService>? = null
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
         fun requestCaptureFromTile(): Boolean {
-            val service = instance ?: return false
+            val service = instanceRef?.get() ?: return false
             service.triggerCapture(fromQuickSettings = true)
             return true
         }

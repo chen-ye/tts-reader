@@ -31,9 +31,11 @@
 
         <activity
             android:name=".ui.ReaderActivity"
+            android:autoRemoveFromRecents="true"
+            android:excludeFromRecents="true"
             android:exported="true"
-            android:launchMode="singleTop"
-            android:theme="@style/Theme.TtsReader"
+            android:launchMode="singleTask"
+            android:theme="@style/Theme.Reader.Sheet"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

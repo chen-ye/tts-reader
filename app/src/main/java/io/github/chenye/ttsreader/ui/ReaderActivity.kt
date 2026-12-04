@@ -8,24 +8,48 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -35,22 +59,27 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -72,13 +101,18 @@ import io.github.chenye.ttsreader.service.ReaderTileService
 import io.github.chenye.ttsreader.storage.ReaderPreferences
 import io.github.chenye.ttsreader.ui.theme.TtsReaderTheme
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 class ReaderActivity : ComponentActivity() {
 
     private var lastHandledSharePayload: String? = null
+    private var sheetResetToken by mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.auto(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT),
+        )
         super.onCreate(savedInstanceState)
 
         val preferences = ReaderPreferences.getInstance(applicationContext)
@@ -86,16 +120,29 @@ class ReaderActivity : ComponentActivity() {
 
         setContent {
             TtsReaderTheme {
-                Surface(
-                    color = MaterialTheme.colorScheme.background,
-                    modifier = Modifier.fillMaxSize(),
-                ) {
-                    ReaderConsoleScreen(
-                        preferences = preferences,
-                        onOpenAccessibilitySettings = ::openAccessibilitySettings,
-                        onRequestAddTile = ::requestQuickSettingsTile,
-                    )
-                }
+                val isDark = isSystemInDarkTheme()
+                ReaderSheetHost(
+                    preferences = preferences,
+                    sheetResetToken = sheetResetToken,
+                    isDarkTheme = isDark,
+                    onUpdateEdgeToEdge = { expanded ->
+                        val statusStyle = if (!expanded || isDark) {
+                            SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                        } else {
+                            SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                        }
+                        enableEdgeToEdge(
+                            statusBarStyle = statusStyle,
+                            navigationBarStyle = SystemBarStyle.auto(
+                                AndroidColor.TRANSPARENT,
+                                AndroidColor.TRANSPARENT,
+                            ),
+                        )
+                    },
+                    onOpenAccessibilitySettings = ::openAccessibilitySettings,
+                    onRequestAddTile = ::requestQuickSettingsTile,
+                    onDismissSheet = { finish() },
+                )
             }
         }
     }
@@ -108,6 +155,9 @@ class ReaderActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?, preferences: ReaderPreferences) {
         if (intent == null) return
+        if (intent.getBooleanExtra(EXTRA_OPEN_AS_SHEET, false)) {
+            sheetResetToken++
+        }
         if (intent.action == Intent.ACTION_SEND && intent.type?.startsWith("text/") == true) {
             val shared = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
             if (shared.isNotEmpty() && shared != lastHandledSharePayload) {
@@ -152,6 +202,7 @@ class ReaderActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_PROMPT_ACCESSIBILITY_SETUP = "extra_prompt_accessibility_setup"
+        const val EXTRA_OPEN_AS_SHEET = "extra_open_as_sheet"
 
         fun createSampleDocument(): ExtractedDocument {
             val sampleBlocks = listOf(
@@ -199,7 +250,6 @@ private fun loadSharedOrPastedText(
             blocks = listOf(ExtractedBlock(id = 0, text = "Fetching article from $url…")),
         )
         DocumentRepository.publishDocument(placeholder, aiCleanEnabled = prefs.aiCleanEnabled, autoPlay = false)
-        // Fetching runs via coroutine from UI or global scope; trigger lightweight loader
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
             runCatching {
                 ShareUrlExtractor.fetchAndExtract(url)
@@ -230,10 +280,128 @@ private fun loadSharedOrPastedText(
     }
 }
 
+@Composable
+private fun ReaderSheetHost(
+    preferences: ReaderPreferences,
+    sheetResetToken: Int,
+    isDarkTheme: Boolean,
+    onUpdateEdgeToEdge: (Boolean) -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
+    onRequestAddTile: ((String) -> Unit) -> Unit,
+    onDismissSheet: () -> Unit,
+) {
+    var isExpanded by remember { mutableStateOf(false) }
+    var dragOffsetPx by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(sheetResetToken) {
+        if (sheetResetToken > 0) {
+            isExpanded = false
+            dragOffsetPx = 0f
+        }
+    }
+
+    LaunchedEffect(isExpanded, isDarkTheme) {
+        onUpdateEdgeToEdge(isExpanded)
+    }
+
+    BackHandler(enabled = isExpanded) {
+        isExpanded = false
+    }
+
+    val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val targetTopOffset = if (isExpanded) 0.dp else statusBarTop + 44.dp
+    val animatedTopOffset by animateDpAsState(targetValue = targetTopOffset, label = "sheetTopOffset")
+    val animatedCornerRadius by animateDpAsState(
+        targetValue = if (isExpanded) 0.dp else 28.dp,
+        label = "sheetCorners",
+    )
+    val scrimAlpha by animateFloatAsState(
+        targetValue = if (isExpanded) 0f else 0.46f,
+        label = "scrimAlpha",
+    )
+
+    val density = LocalDensity.current
+    val dismissThresholdPx = with(density) { 96.dp.toPx() }
+    val expandThresholdPx = with(density) { 56.dp.toPx() }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        // Translucent scrim behind popover sheet
+        if (scrimAlpha > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = scrimAlpha)),
+            )
+        }
+
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Tap-scrim-to-dismiss area above the sheet
+            if (animatedTopOffset > 0.dp) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(animatedTopOffset)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onDismissSheet,
+                        ),
+                )
+            }
+
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(
+                    topStart = animatedCornerRadius,
+                    topEnd = animatedCornerRadius,
+                ),
+                tonalElevation = 1.dp,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .offset { IntOffset(0, dragOffsetPx.roundToInt().coerceAtLeast(0)) },
+            ) {
+                ReaderConsoleScreen(
+                    preferences = preferences,
+                    isExpanded = isExpanded,
+                    onToggleExpanded = {
+                        isExpanded = !isExpanded
+                        dragOffsetPx = 0f
+                    },
+                    onDismissSheet = onDismissSheet,
+                    onDragDelta = { delta ->
+                        dragOffsetPx = (dragOffsetPx + delta).coerceAtLeast(-expandThresholdPx * 1.5f)
+                    },
+                    onDragEnd = {
+                        when {
+                            !isExpanded && dragOffsetPx > dismissThresholdPx -> onDismissSheet()
+                            !isExpanded && dragOffsetPx < -expandThresholdPx -> {
+                                isExpanded = true
+                                dragOffsetPx = 0f
+                            }
+                            isExpanded && dragOffsetPx > dismissThresholdPx -> {
+                                isExpanded = false
+                                dragOffsetPx = 0f
+                            }
+                            else -> dragOffsetPx = 0f
+                        }
+                    },
+                    onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                    onRequestAddTile = onRequestAddTile,
+                )
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ReaderConsoleScreen(
     preferences: ReaderPreferences,
+    isExpanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    onDismissSheet: () -> Unit,
+    onDragDelta: (Float) -> Unit,
+    onDragEnd: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onRequestAddTile: ((String) -> Unit) -> Unit,
 ) {
@@ -324,21 +492,68 @@ private fun ReaderConsoleScreen(
     val segments = docState.segments
 
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
+        containerColor = MaterialTheme.colorScheme.surface,
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
-            TopAppBar(
-                title = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(if (isExpanded) Modifier.statusBarsPadding() else Modifier),
+            ) {
+                // Drag handle region (always draggable to collapse/dismiss or expand)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .pointerInput(isExpanded) {
+                            detectVerticalDragGestures(
+                                onDragEnd = onDragEnd,
+                                onDragCancel = onDragEnd,
+                                onVerticalDrag = { _, dragAmount -> onDragDelta(dragAmount) },
+                            )
+                        }
+                        .padding(top = 10.dp, bottom = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.32f),
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier
+                            .width(36.dp)
+                            .height(4.dp),
+                    ) {}
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 6.dp, end = 6.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(
+                        onClick = onToggleExpanded,
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(
+                                if (isExpanded) R.drawable.ic_fullscreen_exit else R.drawable.ic_fullscreen,
+                            ),
+                            contentDescription = if (isExpanded) "Collapse to sheet" else "Expand fullscreen",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
                     Text(
-                        text = "TTS Reader",
+                        text = "Reader",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 4.dp),
                     )
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                ),
-                actions = {
+
                     FilterChip(
                         selected = settings.aiCleanEnabled && docState.aiCleanStatus != AiCleanStatus.UNAVAILABLE,
                         onClick = {
@@ -365,7 +580,11 @@ private fun ReaderConsoleScreen(
                                 maxLines = 1,
                             )
                         },
-                        modifier = Modifier.heightIn(min = 48.dp),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            selectedLeadingIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        ),
                     )
 
                     IconButton(
@@ -378,6 +597,7 @@ private fun ReaderConsoleScreen(
                         Icon(
                             painter = painterResource(R.drawable.ic_content_paste),
                             contentDescription = "Paste text or URL",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
 
@@ -388,10 +608,26 @@ private fun ReaderConsoleScreen(
                         Icon(
                             painter = painterResource(R.drawable.ic_settings),
                             contentDescription = "Voice and engine settings",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                },
-            )
+
+                    IconButton(
+                        onClick = onDismissSheet,
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_close),
+                            contentDescription = "Close reader",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                )
+            }
         },
         bottomBar = {
             BottomPlayerBar(
@@ -433,53 +669,112 @@ private fun ReaderConsoleScreen(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            if (activeDoc?.sourceLabel == "Loading article…") {
-                LinearProgressIndicator(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(horizontal = 16.dp),
-                )
-            }
+            Column(modifier = Modifier.fillMaxSize()) {
+                if (activeDoc?.sourceLabel == "Loading article…") {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 22.dp),
+                    )
+                }
 
-            ReaderDocumentView(
-                document = activeDoc,
-                segments = segments,
-                activeSentenceIndex = playback.currentSentenceIndex,
-                activeWordRange = playback.activeWordRange,
-                statusNotice = docState.statusBannerMessage,
-                accessibilityEnabled = a11yEnabledInSettings,
-                accessibilityConnected = a11yConnected,
-                tileAddedHint = tileAddedHint,
-                onOpenAccessibilitySettings = onOpenAccessibilitySettings,
-                onRequestAddTile = {
-                    onRequestAddTile { message ->
-                        tileAddedHint = true
-                        scope.launch {
-                            snackbarHostState.showSnackbar(message)
+                val fetchUrl = activeDoc?.sourceUrl?.takeIf {
+                    it.isNotBlank() &&
+                        activeDoc.extractionMethod != ExtractionMethod.SHARED_URL &&
+                        activeDoc.sourceLabel != "Loading article…"
+                }
+                if (fetchUrl != null) {
+                    val isCollapsed = activeDoc.collapsedSectionsDetected
+                    Box(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .widthIn(max = 680.dp)
+                                .fillMaxWidth()
+                                .padding(horizontal = 22.dp, vertical = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            FilterChip(
+                                selected = isCollapsed,
+                                onClick = {
+                                    loadSharedOrPastedText(fetchUrl, preferences, isShareIntent = false)
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_refresh),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = "Fetch Full Article",
+                                        maxLines = 1,
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    selectedLeadingIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                ),
+                            )
+                            if (isCollapsed) {
+                                Text(
+                                    text = "Collapsed sections detected",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
-                },
-                onDismissNotice = { DocumentRepository.publishNotice(null) },
-                onSentenceClick = { index ->
-                    ensureNotificationPermissionIfNeeded()
-                    ReaderPlaybackService.dispatchAction(context, ReaderPlaybackService.ACTION_JUMP_SENTENCE) {
-                        putExtra(ReaderPlaybackService.EXTRA_SENTENCE_INDEX, index)
-                        putExtra(ReaderPlaybackService.EXTRA_AUTO_PLAY, true)
-                    }
-                },
-                onLoadSampleArticle = {
-                    val sample = ReaderActivity.createSampleDocument()
-                    DocumentRepository.publishDocument(
-                        document = sample,
-                        aiCleanEnabled = settings.aiCleanEnabled,
-                        autoPlay = false,
-                    )
-                },
-                onOpenPasteDialog = {
-                    pasteInitialText = readClipboardText(context).orEmpty()
-                    showPasteDialog = true
-                },
-            )
+                }
+
+                ReaderDocumentView(
+                    document = activeDoc,
+                    segments = segments,
+                    activeSentenceIndex = playback.currentSentenceIndex,
+                    activeWordRange = playback.activeWordRange,
+                    statusNotice = docState.statusBannerMessage,
+                    accessibilityEnabled = a11yEnabledInSettings,
+                    accessibilityConnected = a11yConnected,
+                    tileAddedHint = tileAddedHint,
+                    onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                    onRequestAddTile = {
+                        onRequestAddTile { message ->
+                            tileAddedHint = true
+                            scope.launch {
+                                snackbarHostState.showSnackbar(message)
+                            }
+                        }
+                    },
+                    onDismissNotice = { DocumentRepository.publishNotice(null) },
+                    onSentenceClick = { index ->
+                        ensureNotificationPermissionIfNeeded()
+                        ReaderPlaybackService.dispatchAction(context, ReaderPlaybackService.ACTION_JUMP_SENTENCE) {
+                            putExtra(ReaderPlaybackService.EXTRA_SENTENCE_INDEX, index)
+                            putExtra(ReaderPlaybackService.EXTRA_AUTO_PLAY, true)
+                        }
+                    },
+                    onLoadSampleArticle = {
+                        val sample = ReaderActivity.createSampleDocument()
+                        DocumentRepository.publishDocument(
+                            document = sample,
+                            aiCleanEnabled = settings.aiCleanEnabled,
+                            autoPlay = false,
+                        )
+                    },
+                    onOpenPasteDialog = {
+                        pasteInitialText = readClipboardText(context).orEmpty()
+                        showPasteDialog = true
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
         }
     }
 
