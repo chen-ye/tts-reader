@@ -22,6 +22,9 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
 
+      - name: Verify generated launcher icon XMLs
+        run: python3 scripts/generate_icon.py --check
+
       - name: Set up JDK 21
         uses: actions/setup-java@v6
         with:

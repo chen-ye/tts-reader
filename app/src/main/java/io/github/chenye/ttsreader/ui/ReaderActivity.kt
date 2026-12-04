@@ -786,6 +786,8 @@ private fun ReaderConsoleScreen(
             },
             onRateChange = { preferences.setSpeechRate(it) },
             onPitchChange = { preferences.setPitch(it) },
+            onBreathGroupChunkingChange = { preferences.setBreathGroupChunkingEnabled(it) },
+            onTargetChunkCharsChange = { preferences.setTargetChunkChars(it) },
             onResetProsody = {
                 preferences.setSpeechRate(io.github.chenye.ttsreader.storage.ReaderSettings.DEFAULT_SPEECH_RATE)
                 preferences.setPitch(io.github.chenye.ttsreader.storage.ReaderSettings.DEFAULT_PITCH)

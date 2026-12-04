@@ -1,5 +1,6 @@
 package io.github.chenye.ttsreader.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -24,6 +26,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
@@ -40,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -49,6 +53,7 @@ import io.github.chenye.ttsreader.tts.TtsEngineDiscovery
 import io.github.chenye.ttsreader.tts.TtsEngineInfo
 import io.github.chenye.ttsreader.tts.TtsVoiceInfo
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -57,6 +62,8 @@ fun VoicePickerSheet(
     onSelectEngineAndVoice: (String?, String?) -> Unit,
     onRateChange: (Float) -> Unit,
     onPitchChange: (Float) -> Unit,
+    onBreathGroupChunkingChange: (Boolean) -> Unit,
+    onTargetChunkCharsChange: (Int) -> Unit,
     onResetProsody: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -86,6 +93,21 @@ fun VoicePickerSheet(
         }
     }
 
+    val chunkSliderSteps = remember {
+        ((ReaderSettings.MAX_TARGET_CHUNK_CHARS - ReaderSettings.MIN_TARGET_CHUNK_CHARS) /
+            ReaderSettings.TARGET_CHUNK_CHARS_STEP) - 1
+    }
+    val targetChunkSliderState = rememberSliderState(
+        value = settings.targetChunkChars.toFloat(),
+        steps = chunkSliderSteps,
+        trackRange = ReaderSettings.MIN_TARGET_CHUNK_CHARS.toFloat()..ReaderSettings.MAX_TARGET_CHUNK_CHARS.toFloat(),
+    )
+    LaunchedEffect(settings.targetChunkChars) {
+        if (!targetChunkSliderState.isDragging) {
+            targetChunkSliderState.value = settings.targetChunkChars.toFloat()
+        }
+    }
+
     val engines = remember(context) { TtsEngineDiscovery.discoverEngines(context.applicationContext) }
     val activeEnginePkg = settings.enginePackage
         ?: engines.firstOrNull { it.isSystemDefault }?.packageName
@@ -110,7 +132,7 @@ fun VoicePickerSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -130,46 +152,127 @@ fun VoicePickerSheet(
                 }
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = String.format(Locale.US, "Speed: %.2fx", settings.speechRate),
-                    style = MaterialTheme.typography.labelLarge,
-                )
-                Slider(
-                    state = rateSliderState,
-                    onValueChange = { value ->
-                        rateSliderState.value = value
-                        onRateChange(value)
-                    },
-                )
-
-                Text(
-                    text = String.format(Locale.US, "Pitch: %.2fx", settings.pitch),
-                    style = MaterialTheme.typography.labelLarge,
-                )
-                Slider(
-                    state = pitchSliderState,
-                    onValueChange = { value ->
-                        pitchSliderState.value = value
-                        onPitchChange(value)
-                    },
-                )
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-            Text(
-                text = "TTS Engine",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 320.dp),
+                    .heightIn(max = 560.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                item(key = "prosody_controls") {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = String.format(Locale.US, "Speed: %.2fx", settings.speechRate),
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        Slider(
+                            state = rateSliderState,
+                            onValueChange = { value ->
+                                rateSliderState.value = value
+                                onRateChange(value)
+                            },
+                        )
+
+                        Text(
+                            text = String.format(Locale.US, "Pitch: %.2fx", settings.pitch),
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        Slider(
+                            state = pitchSliderState,
+                            onValueChange = { value ->
+                                pitchSliderState.value = value
+                                onPitchChange(value)
+                            },
+                        )
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .toggleable(
+                                    value = settings.breathGroupChunkingEnabled,
+                                    role = Role.Switch,
+                                    onValueChange = onBreathGroupChunkingChange,
+                                )
+                                .heightIn(min = 48.dp)
+                                .padding(vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "Breath-group chunking",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = "Pack nearby sentences within a paragraph for smoother prosody; keeps first chunk short for fast start",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = settings.breathGroupChunkingEnabled,
+                                onCheckedChange = null,
+                            )
+                        }
+
+                        AnimatedVisibility(visible = settings.breathGroupChunkingEnabled) {
+                            val displayedChars = ReaderSettings.snapTargetChunkChars(
+                                targetChunkSliderState.value.roundToInt(),
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "Target chunk size",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = "$displayedChars chars",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                                Slider(
+                                    state = targetChunkSliderState,
+                                    enabled = settings.breathGroupChunkingEnabled,
+                                    onValueChange = { value ->
+                                        targetChunkSliderState.value = value
+                                    },
+                                    onValueChangeFinished = {
+                                        val snapped = ReaderSettings.snapTargetChunkChars(
+                                            targetChunkSliderState.value.roundToInt(),
+                                        )
+                                        targetChunkSliderState.value = snapped.toFloat()
+                                        if (snapped != settings.targetChunkChars) {
+                                            onTargetChunkCharsChange(snapped)
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item(key = "engines_divider") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Text(
+                            text = "TTS Engine",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
                 item(key = "engines_row") {
                     EngineSelectorList(
                         engines = engines,
@@ -291,9 +394,11 @@ fun VoicePickerSheet(
                         }
                     }
                 }
-            }
 
-            Spacer(modifier = Modifier.height(16.dp))
+                item(key = "bottom_spacer") {
+                    Spacer(modifier = Modifier.height(16.dp))
+                }
+            }
         }
     }
 }

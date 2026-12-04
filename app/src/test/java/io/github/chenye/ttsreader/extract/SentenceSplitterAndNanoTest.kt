@@ -36,6 +36,46 @@ class SentenceSplitterAndNanoTest {
     }
 
     @Test
+    fun guardsAbbreviationsDecimalsVersionsQuotesAndNewlines() {
+        val text = "Dr. Smith and Prof. Lee met Mrs. Chen vs. Mr. Brown at U.S. HQ, e.g. Room 2, i.e. Lab Two. " +
+            "J. K. Rowling reviewed Fig. 3 on v1.2.4 at 3.14 seconds. \"Wait!\" she said. \"Stop!\" He ran."
+        val sentences = SentenceSplitter.splitParagraph(text, Locale.US)
+
+        assertEquals(5, sentences.size)
+        assertTrue(sentences[0].startsWith("Dr. Smith"))
+        assertTrue(sentences[0].contains("e.g. Room 2, i.e. Lab Two."))
+        assertTrue(sentences[1].startsWith("J. K. Rowling"))
+        assertTrue(sentences[1].contains("v1.2.4 at 3.14"))
+        assertEquals("\"Wait!\" she said.", sentences[2])
+        assertEquals("\"Stop!\"", sentences[3])
+        assertEquals("He ran.", sentences[4])
+
+        val multiline = "Section Heading\nFirst sentence here. Second sentence here."
+        assertEquals(
+            "Section Heading.\nFirst sentence here. Second sentence here.",
+            SentenceSplitter.ensureLineTerminalPunctuation(multiline),
+        )
+        val lineSplit = SentenceSplitter.splitParagraph(multiline, Locale.US)
+        assertEquals(listOf("Section Heading", "First sentence here.", "Second sentence here."), lineSplit)
+    }
+
+    @Test
+    fun splitsOversizedUnpunctuatedBlockSafelyUnderMaxSpeechInputLength() {
+        val longUnpunctuated = List(900) { "word$it" }.joinToString(" ")
+        assertTrue(longUnpunctuated.length > SentenceSplitter.MAX_SPEECH_INPUT_CHARS)
+
+        val segments = SentenceSplitter.splitBlocks(
+            listOf(ExtractedBlock(id = 0, text = longUnpunctuated)),
+            Locale.US,
+        )
+        assertTrue(segments.size >= 2)
+        for (seg in segments) {
+            assertTrue("Segment exceeded 3900 chars: ${seg.text.length}", seg.text.length < SentenceSplitter.MAX_SPEECH_INPUT_CHARS)
+        }
+        assertEquals(longUnpunctuated, segments.joinToString(" ") { it.text })
+    }
+
+    @Test
     fun readability4jParsesHtmlArticleCleanly() {
         val html = """
             <html>

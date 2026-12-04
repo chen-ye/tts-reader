@@ -1,5 +1,7 @@
 package io.github.chenye.ttsreader.tts
 
+import io.github.chenye.ttsreader.model.SentenceSegment
+
 class SentenceAudioBuffer(
     val sentenceIndex: Int,
     val sampleRateHz: Int,
@@ -8,7 +10,23 @@ class SentenceAudioBuffer(
     val pcmData: ByteArray,
     val wordMarkers: List<WordMarker>,
 ) {
+    fun withSentenceIndex(newIndex: Int): SentenceAudioBuffer =
+        if (sentenceIndex == newIndex) {
+            this
+        } else {
+            SentenceAudioBuffer(
+                sentenceIndex = newIndex,
+                sampleRateHz = sampleRateHz,
+                audioEncoding = audioEncoding,
+                channelCount = channelCount,
+                pcmData = pcmData,
+                wordMarkers = wordMarkers,
+            )
+        }
     val bytesPerFrame: Int = WavAudioUtils.bytesPerFrame(audioEncoding, channelCount)
+
+    val totalFrames: Int
+        get() = pcmData.size / bytesPerFrame.coerceAtLeast(1)
 
     val durationMs: Long = WavAudioUtils.bytesToDurationMs(
         byteCount = pcmData.size.toLong(),
@@ -34,7 +52,7 @@ class SentenceAudioBuffer(
     }
 
     companion object {
-        fun activeWordAtFrame(frame: Int, markers: List<WordMarker>): IntRange? {
+        fun activeWordMarkerAtFrame(frame: Int, markers: List<WordMarker>): WordMarker? {
             if (markers.isEmpty()) return null
             var chosen: WordMarker? = null
             for (marker in markers) {
@@ -44,7 +62,11 @@ class SentenceAudioBuffer(
                     break
                 }
             }
-            val active = chosen ?: markers.first()
+            return chosen ?: markers.first()
+        }
+
+        fun activeWordAtFrame(frame: Int, markers: List<WordMarker>): IntRange? {
+            val active = activeWordMarkerAtFrame(frame, markers) ?: return null
             return active.charStart until active.charEnd
         }
     }
@@ -61,17 +83,39 @@ class LookaheadBufferModel(
     val retainedWindowMs: Long = RETAINED_WINDOW_MS,
 ) {
     private val buffers = linkedMapOf<Int, SentenceAudioBuffer>()
+    private val inFlightIndices = mutableSetOf<Int>()
     private var refillActive = true
 
     @Synchronized
     fun clear() {
         buffers.clear()
+        inFlightIndices.clear()
         refillActive = true
     }
 
     @Synchronized
+    fun markInFlight(sentenceIndex: Int): Boolean {
+        if (buffers.containsKey(sentenceIndex)) return false
+        return inFlightIndices.add(sentenceIndex)
+    }
+
+    @Synchronized
+    fun clearInFlight(sentenceIndex: Int) {
+        inFlightIndices.remove(sentenceIndex)
+    }
+
+    @Synchronized
+    fun clearAllInFlight() {
+        inFlightIndices.clear()
+    }
+
+    @Synchronized
+    fun inFlightIndices(): Set<Int> = inFlightIndices.toSet()
+
+    @Synchronized
     fun put(buffer: SentenceAudioBuffer) {
         buffers[buffer.sentenceIndex] = buffer
+        inFlightIndices.remove(buffer.sentenceIndex)
     }
 
     @Synchronized
@@ -79,6 +123,23 @@ class LookaheadBufferModel(
 
     @Synchronized
     fun bufferedIndices(): Set<Int> = buffers.keys.toSet()
+
+    @Synchronized
+    fun remapIndices(oldToNewIndex: Map<Int, Int>) {
+        val remappedBuffers = linkedMapOf<Int, SentenceAudioBuffer>()
+        for ((oldIdx, buf) in buffers) {
+            val newIdx = oldToNewIndex[oldIdx] ?: continue
+            remappedBuffers[newIdx] = buf.withSentenceIndex(newIdx)
+        }
+        buffers.clear()
+        buffers.putAll(remappedBuffers)
+
+        val remappedInFlight = inFlightIndices.mapNotNullTo(mutableSetOf()) { oldIdx ->
+            oldToNewIndex[oldIdx]
+        }
+        inFlightIndices.clear()
+        inFlightIndices.addAll(remappedInFlight)
+    }
 
     @Synchronized
     fun unplayedBufferedMs(
@@ -116,7 +177,10 @@ class LookaheadBufferModel(
         if (!refillActive) return null
 
         var candidate = currentSentenceIndex.coerceAtLeast(0)
-        while (candidate < totalSentences && buffers.containsKey(candidate)) {
+        while (
+            candidate < totalSentences &&
+            (buffers.containsKey(candidate) || candidate in inFlightIndices)
+        ) {
             candidate++
         }
         return if (candidate < totalSentences) candidate else null
@@ -242,5 +306,148 @@ class LookaheadBufferModel(
         const val LOW_WATERMARK_MS = 15_000L
         const val HIGH_WATERMARK_MS = 45_000L
         const val RETAINED_WINDOW_MS = 30_000L
+    }
+}
+
+data class SegmentMatchKey(
+    val blockId: Int,
+    val text: String,
+    val occurrenceInBlock: Int,
+)
+
+data class ChunkMatchKey(
+    val segmentKeys: List<SegmentMatchKey>,
+)
+
+sealed interface LiveDocumentRemapPlan {
+    data object ResetToEmpty : LiveDocumentRemapPlan
+
+    data class PreservedActive(
+        val newActiveIndex: Int,
+        val oldToNewIndex: Map<Int, Int>,
+        val droppedOldIndices: Set<Int>,
+    ) : LiveDocumentRemapPlan
+
+    data class ActiveBlockDropped(
+        val nextSurvivingIndex: Int,
+        val oldToNewIndex: Map<Int, Int>,
+        val droppedOldIndices: Set<Int>,
+    ) : LiveDocumentRemapPlan
+}
+
+object SegmentRemapper {
+    fun buildKeys(segments: List<SentenceSegment>): List<SegmentMatchKey> {
+        val counts = HashMap<Pair<Int, String>, Int>(segments.size)
+        return segments.map { seg ->
+            val pair = seg.blockId to seg.text
+            val occ = counts[pair] ?: 0
+            counts[pair] = occ + 1
+            SegmentMatchKey(blockId = seg.blockId, text = seg.text, occurrenceInBlock = occ)
+        }
+    }
+
+    fun buildChunkKeys(
+        chunks: List<SynthChunk>,
+        segmentKeys: List<SegmentMatchKey>,
+    ): List<ChunkMatchKey> {
+        return chunks.map { chunk ->
+            ChunkMatchKey(
+                segmentKeys = chunk.sentenceSpans.map { span ->
+                    segmentKeys[span.segmentIndex]
+                },
+            )
+        }
+    }
+
+    fun buildChunkIndexMapping(
+        oldChunkKeys: List<ChunkMatchKey>,
+        newChunkKeys: List<ChunkMatchKey>,
+    ): Map<Int, Int> {
+        if (oldChunkKeys.isEmpty() || newChunkKeys.isEmpty()) return emptyMap()
+        val newKeyToIndex = HashMap<ChunkMatchKey, Int>(newChunkKeys.size)
+        for (i in newChunkKeys.indices) {
+            newKeyToIndex[newChunkKeys[i]] = i
+        }
+        val mapping = LinkedHashMap<Int, Int>(oldChunkKeys.size)
+        for (oldIdx in oldChunkKeys.indices) {
+            val newIdx = newKeyToIndex[oldChunkKeys[oldIdx]]
+            if (newIdx != null) {
+                mapping[oldIdx] = newIdx
+            }
+        }
+        return mapping
+    }
+
+    fun buildIndexMapping(
+        oldSegments: List<SentenceSegment>,
+        newSegments: List<SentenceSegment>,
+    ): Map<Int, Int> {
+        if (oldSegments.isEmpty() || newSegments.isEmpty()) return emptyMap()
+        val newKeys = buildKeys(newSegments)
+        val newKeyToIndex = HashMap<SegmentMatchKey, Int>(newKeys.size)
+        for (i in newKeys.indices) {
+            newKeyToIndex[newKeys[i]] = i
+        }
+        val oldKeys = buildKeys(oldSegments)
+        val mapping = LinkedHashMap<Int, Int>(oldKeys.size)
+        for (oldIdx in oldKeys.indices) {
+            val newIdx = newKeyToIndex[oldKeys[oldIdx]]
+            if (newIdx != null) {
+                mapping[oldIdx] = newIdx
+            }
+        }
+        return mapping
+    }
+
+    fun findNearestSurvivingNewIndex(
+        oldIndex: Int,
+        oldSegmentsSize: Int,
+        oldToNewIndex: Map<Int, Int>,
+    ): Int {
+        for (i in (oldIndex + 1) until oldSegmentsSize) {
+            val mapped = oldToNewIndex[i]
+            if (mapped != null) return mapped
+        }
+        for (i in (oldIndex - 1) downTo 0) {
+            val mapped = oldToNewIndex[i]
+            if (mapped != null) return mapped
+        }
+        return 0
+    }
+
+    fun planLiveUpdate(
+        oldSegments: List<SentenceSegment>,
+        newSegments: List<SentenceSegment>,
+        currentSentenceIndex: Int,
+        bufferModel: LookaheadBufferModel,
+    ): LiveDocumentRemapPlan {
+        if (newSegments.isEmpty()) {
+            bufferModel.clear()
+            return LiveDocumentRemapPlan.ResetToEmpty
+        }
+        val oldToNew = buildIndexMapping(oldSegments, newSegments)
+        val droppedOldIndices = buildSet {
+            for (i in oldSegments.indices) {
+                if (i !in oldToNew) add(i)
+            }
+        }
+        bufferModel.remapIndices(oldToNew)
+
+        val clampedOld = currentSentenceIndex.coerceIn(0, (oldSegments.size - 1).coerceAtLeast(0))
+        val remappedActive = oldToNew[clampedOld]
+        return if (remappedActive != null) {
+            LiveDocumentRemapPlan.PreservedActive(
+                newActiveIndex = remappedActive,
+                oldToNewIndex = oldToNew,
+                droppedOldIndices = droppedOldIndices,
+            )
+        } else {
+            val nextIdx = findNearestSurvivingNewIndex(clampedOld, oldSegments.size, oldToNew)
+            LiveDocumentRemapPlan.ActiveBlockDropped(
+                nextSurvivingIndex = nextIdx,
+                oldToNewIndex = oldToNew,
+                droppedOldIndices = droppedOldIndices,
+            )
+        }
     }
 }

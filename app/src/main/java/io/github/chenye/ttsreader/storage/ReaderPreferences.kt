@@ -6,6 +6,7 @@ import androidx.core.content.edit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlin.math.roundToInt
 
 data class ReaderSettings(
     val enginePackage: String? = null,
@@ -14,6 +15,8 @@ data class ReaderSettings(
     val pitch: Float = DEFAULT_PITCH,
     val aiCleanEnabled: Boolean = true,
     val autoPlayOnCapture: Boolean = true,
+    val breathGroupChunkingEnabled: Boolean = DEFAULT_BREATH_GROUP_CHUNKING_ENABLED,
+    val targetChunkChars: Int = DEFAULT_TARGET_CHUNK_CHARS,
 ) {
     companion object {
         const val DEFAULT_SPEECH_RATE = 1.0f
@@ -22,6 +25,18 @@ data class ReaderSettings(
         const val MAX_RATE = 2.5f
         const val MIN_PITCH = 0.5f
         const val MAX_PITCH = 2.0f
+        const val DEFAULT_BREATH_GROUP_CHUNKING_ENABLED = true
+        const val DEFAULT_TARGET_CHUNK_CHARS = 360
+        const val MIN_TARGET_CHUNK_CHARS = 150
+        const val MAX_TARGET_CHUNK_CHARS = 600
+        const val TARGET_CHUNK_CHARS_STEP = 30
+
+        fun snapTargetChunkChars(chars: Int): Int {
+            val clamped = chars.coerceIn(MIN_TARGET_CHUNK_CHARS, MAX_TARGET_CHUNK_CHARS)
+            val steps = ((clamped - MIN_TARGET_CHUNK_CHARS).toFloat() / TARGET_CHUNK_CHARS_STEP.toFloat()).roundToInt()
+            return (MIN_TARGET_CHUNK_CHARS + steps * TARGET_CHUNK_CHARS_STEP)
+                .coerceIn(MIN_TARGET_CHUNK_CHARS, MAX_TARGET_CHUNK_CHARS)
+        }
     }
 }
 
@@ -71,6 +86,17 @@ class ReaderPreferences(
         _settings.value = readSnapshot()
     }
 
+    fun setBreathGroupChunkingEnabled(enabled: Boolean) {
+        prefs.edit { putBoolean(KEY_BREATH_GROUP_CHUNKING_ENABLED, enabled) }
+        _settings.value = readSnapshot()
+    }
+
+    fun setTargetChunkChars(chars: Int) {
+        val snapped = ReaderSettings.snapTargetChunkChars(chars)
+        prefs.edit { putInt(KEY_TARGET_CHUNK_CHARS, snapped) }
+        _settings.value = readSnapshot()
+    }
+
     private fun readSnapshot(): ReaderSettings {
         val engine = prefs.getString(KEY_ENGINE_PACKAGE, null)?.trim()?.takeIf { it.isNotEmpty() }
         val voice = prefs.getString(KEY_VOICE_NAME, null)?.trim()?.takeIf { it.isNotEmpty() }
@@ -80,6 +106,13 @@ class ReaderPreferences(
             .coerceIn(ReaderSettings.MIN_PITCH, ReaderSettings.MAX_PITCH)
         val aiClean = prefs.getBoolean(KEY_AI_CLEAN_ENABLED, true)
         val autoPlay = prefs.getBoolean(KEY_AUTO_PLAY_CAPTURE, true)
+        val breathGroup = prefs.getBoolean(
+            KEY_BREATH_GROUP_CHUNKING_ENABLED,
+            ReaderSettings.DEFAULT_BREATH_GROUP_CHUNKING_ENABLED,
+        )
+        val targetChunkChars = ReaderSettings.snapTargetChunkChars(
+            prefs.getInt(KEY_TARGET_CHUNK_CHARS, ReaderSettings.DEFAULT_TARGET_CHUNK_CHARS),
+        )
         return ReaderSettings(
             enginePackage = engine,
             voiceName = voice,
@@ -87,6 +120,8 @@ class ReaderPreferences(
             pitch = pitch,
             aiCleanEnabled = aiClean,
             autoPlayOnCapture = autoPlay,
+            breathGroupChunkingEnabled = breathGroup,
+            targetChunkChars = targetChunkChars,
         )
     }
 
@@ -98,6 +133,8 @@ class ReaderPreferences(
         private const val KEY_PITCH = "pitch"
         private const val KEY_AI_CLEAN_ENABLED = "ai_clean_enabled"
         private const val KEY_AUTO_PLAY_CAPTURE = "auto_play_capture"
+        private const val KEY_BREATH_GROUP_CHUNKING_ENABLED = "breath_group_chunking_enabled"
+        private const val KEY_TARGET_CHUNK_CHARS = "target_chunk_chars"
 
         @Volatile
         private var instance: ReaderPreferences? = null

@@ -22,3 +22,5 @@ captures/
 .omo/
 .claude/
 .cursor/
+__pycache__/
+*.py[cod]
