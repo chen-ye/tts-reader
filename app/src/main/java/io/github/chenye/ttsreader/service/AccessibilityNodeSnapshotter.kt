@@ -18,19 +18,65 @@ data class AccessibilitySnapshot(
     val browserUrl: String? = null,
 )
 
+internal data class SnapshotWebExtras(
+    val roleDescription: String? = null,
+    val chromeRole: String? = null,
+    val cssDisplay: String? = null,
+    val targetUrl: String? = null,
+    val clickableScore: Int? = null,
+    val hasImage: Boolean = false,
+    val offscreen: Boolean = false,
+    val unclippedTop: Int? = null,
+    val unclippedBottom: Int? = null,
+)
+
+internal interface SnapshotNodeSource {
+    val identityKey: Any
+    val windowId: Int
+    val className: String
+    val packageName: String
+    val viewIdResourceName: String
+    val text: String?
+    val contentDescription: String?
+    val hintText: String?
+    val isVisibleToUser: Boolean
+    val isFocused: Boolean
+    val isClickable: Boolean
+    val isEditable: Boolean
+    val isScrollable: Boolean
+    val isCheckable: Boolean
+    val isHeading: Boolean
+    val collectionRowCount: Int
+    val hasHtmlElementAction: Boolean
+    val childCount: Int
+    fun getChild(index: Int): SnapshotNodeSource?
+    fun getBoundsInScreen(): RectBounds
+    fun readExtras(): SnapshotWebExtras
+}
+
+internal data class SnapshotWindowInfo(
+    val id: Int,
+    val type: Int,
+    val width: Int,
+    val height: Int,
+    val isActive: Boolean,
+    val rootProvider: () -> SnapshotNodeSource?,
+)
+
 object AccessibilityNodeSnapshotter {
 
-    private const val NATIVE_MAX_DEPTH = 48
-    private const val NATIVE_MAX_NODES = 4_000
-    private const val NATIVE_MAX_CHILDREN = 250
+    internal const val NATIVE_MAX_DEPTH = 48
+    internal const val NATIVE_MAX_NODES = 4_000
+    internal const val NATIVE_MAX_CHILDREN = 250
 
-    private const val WEB_MAX_DEPTH = 96
-    private const val WEB_MAX_NODES = 25_000
-    private const val WEB_MAX_CHILDREN = 2_000
+    internal const val WEB_MAX_DEPTH = 96
+    internal const val WEB_MAX_NODES = 25_000
+    internal const val WEB_MAX_CHILDREN = 2_000
 
     private const val URL_SCAN_MAX_DEPTH = 10
     private const val URL_SCAN_MAX_NODES = 80
 
+    private const val WINDOW_TYPE_APPLICATION = AccessibilityWindowInfo.TYPE_APPLICATION
     private const val ACTION_NEXT_HTML_ELEMENT_MASK = AccessibilityNodeInfo.ACTION_NEXT_HTML_ELEMENT // 0x400
 
     private val browserChromeIdRegex = Regex(
@@ -102,56 +148,81 @@ object AccessibilityNodeSnapshotter {
         val screenWidth = metrics.widthPixels.coerceAtLeast(1)
         val screenHeight = metrics.heightPixels.coerceAtLeast(1)
         val selfPackage = service.packageName
-
-        val appWindows = runCatching { service.windows.orEmpty() }
+        val winRect = Rect()
+        val windows = runCatching { service.windows.orEmpty() }
             .getOrDefault(emptyList())
-            .filter { win ->
-                win.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
-                    win.root != null &&
-                    win.root?.packageName?.toString() != selfPackage
+            .mapNotNull { win ->
+                if (win.type != WINDOW_TYPE_APPLICATION) return@mapNotNull null
+                val initialRoot = runCatching { win.root }.getOrNull() ?: return@mapNotNull null
+                if (initialRoot.packageName?.toString() == selfPackage) return@mapNotNull null
+                win.getBoundsInScreen(winRect)
+                SnapshotWindowInfo(
+                    id = win.id,
+                    type = win.type,
+                    width = winRect.width().coerceAtLeast(0),
+                    height = winRect.height().coerceAtLeast(0),
+                    isActive = win.isActive,
+                    rootProvider = { FrameworkNodeSource(initialRoot) },
+                )
             }
 
-        val winRect = Rect()
+        return captureFromWindows(
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            selfPackage = selfPackage,
+            windows = windows,
+            activeRootProvider = {
+                runCatching { service.rootInActiveWindow }.getOrNull()?.let(::FrameworkNodeSource)
+            },
+        )
+    }
+
+    internal fun captureFromWindows(
+        screenWidth: Int,
+        screenHeight: Int,
+        selfPackage: String,
+        windows: List<SnapshotWindowInfo>,
+        activeRootProvider: () -> SnapshotNodeSource?,
+    ): AccessibilitySnapshot {
+        val appWindows = windows.filter { it.type == WINDOW_TYPE_APPLICATION }
         val tallestWindow = appWindows.maxWithOrNull(
-            compareBy<AccessibilityWindowInfo> { win ->
-                win.getBoundsInScreen(winRect)
-                winRect.height().coerceAtLeast(0)
-            }.thenBy { win ->
-                win.getBoundsInScreen(winRect)
-                winRect.width().toLong().coerceAtLeast(0L) * winRect.height().toLong().coerceAtLeast(0L)
-            }.thenBy { it.isActive },
+            compareBy<SnapshotWindowInfo> { it.height.coerceAtLeast(0) }
+                .thenBy { it.width.toLong().coerceAtLeast(0L) * it.height.toLong().coerceAtLeast(0L) }
+                .thenBy { it.isActive },
         )
 
         val roots = mutableListOf<DistillerNode>()
         var activeWindowId: Int? = null
         var sourcePackage = ""
-        val nodeCounter = IntArray(1)
-        val visited = HashSet<AccessibilityNodeInfo>()
+        val nativeCounter = IntArray(1)
+        val visited = HashSet<Any>()
         val capturedBrowserUrl = arrayOfNulls<String>(1)
 
-        if (tallestWindow != null) {
+        val tallestRoot = tallestWindow?.rootProvider?.invoke()
+            ?.takeIf { it.packageName != selfPackage }
+
+        if (tallestWindow != null && tallestRoot != null) {
             activeWindowId = tallestWindow.id
-            val rootNode = tallestWindow.root
-            if (rootNode != null) {
-                sourcePackage = rootNode.packageName?.toString().orEmpty()
-                convertNode(
-                    node = rootNode,
-                    depth = 0,
-                    counter = nodeCounter,
-                    inWebView = false,
-                    visited = visited,
-                    capturedBrowserUrl = capturedBrowserUrl,
-                )?.let { roots += it }
-            }
+            sourcePackage = tallestRoot.packageName
+            convertNodeSource(
+                node = tallestRoot,
+                depth = 0,
+                nativeCounter = nativeCounter,
+                webCounter = null,
+                inWebView = false,
+                visited = visited,
+                capturedBrowserUrl = capturedBrowserUrl,
+            )?.let { roots += it }
         } else {
-            val activeRoot = runCatching { service.rootInActiveWindow }.getOrNull()
-            if (activeRoot != null && activeRoot.packageName?.toString() != selfPackage) {
+            val activeRoot = activeRootProvider()
+            if (activeRoot != null && activeRoot.packageName != selfPackage) {
                 activeWindowId = activeRoot.windowId
-                sourcePackage = activeRoot.packageName?.toString().orEmpty()
-                convertNode(
+                sourcePackage = activeRoot.packageName
+                convertNodeSource(
                     node = activeRoot,
                     depth = 0,
-                    counter = nodeCounter,
+                    nativeCounter = nativeCounter,
+                    webCounter = null,
                     inWebView = false,
                     visited = visited,
                     capturedBrowserUrl = capturedBrowserUrl,
@@ -170,19 +241,19 @@ object AccessibilityNodeSnapshotter {
     }
 
     private fun extractBrowserUrlFromSubtree(
-        node: AccessibilityNodeInfo,
+        node: SnapshotNodeSource,
         depth: Int = 0,
         scanBudget: IntArray = intArrayOf(URL_SCAN_MAX_NODES),
-        visited: HashSet<AccessibilityNodeInfo> = HashSet(),
+        visited: HashSet<Any> = HashSet(),
     ): String? {
-        if (depth > URL_SCAN_MAX_DEPTH || scanBudget[0] <= 0 || !visited.add(node)) return null
+        if (depth > URL_SCAN_MAX_DEPTH || scanBudget[0] <= 0 || !visited.add(node.identityKey)) return null
         scanBudget[0]--
 
-        val viewId = node.viewIdResourceName.orEmpty()
+        val viewId = node.viewIdResourceName
         val idShort = viewId.substringAfter(":id/", viewId)
         if (urlBarIdRegex.matches(idShort) && node.isVisibleToUser && !node.isFocused) {
-            val normalized = normalizeBrowserUrl(node.text?.toString())
-                ?: normalizeBrowserUrl(node.contentDescription?.toString())
+            val normalized = normalizeBrowserUrl(node.text)
+                ?: normalizeBrowserUrl(node.contentDescription)
             if (normalized != null) return normalized
         }
 
@@ -196,31 +267,34 @@ object AccessibilityNodeSnapshotter {
         return null
     }
 
-    private fun convertNode(
-        node: AccessibilityNodeInfo,
+    private fun convertNodeSource(
+        node: SnapshotNodeSource,
         depth: Int,
-        counter: IntArray,
+        nativeCounter: IntArray,
+        webCounter: IntArray?,
         inWebView: Boolean,
-        visited: HashSet<AccessibilityNodeInfo>,
+        visited: HashSet<Any>,
         capturedBrowserUrl: Array<String?>,
     ): DistillerNode? {
-        if (!visited.add(node)) return null
+        if (!visited.add(node.identityKey)) return null
 
-        val className = node.className?.toString().orEmpty()
-        val viewId = node.viewIdResourceName.orEmpty()
-        val hasHtmlAction = runCatching {
-            node.actionList.any { it.id == ACTION_NEXT_HTML_ELEMENT_MASK }
-        }.getOrDefault(false)
+        val className = node.className
+        val viewId = node.viewIdResourceName
         val isWebNode = inWebView ||
             className == "android.webkit.WebView" ||
             className.endsWith(".WebView") ||
-            hasHtmlAction
+            node.hasHtmlElementAction
 
+        // Give each WebView subtree its own dedicated node counter (capped at WEB_MAX_NODES) and depth origin
+        // so deep native Compose trees or an earlier sibling WebView in a pager cannot starve the active WebView.
+        val effectiveDepth = if (!inWebView && isWebNode) 0 else depth
+        val activeWebCounter = if (isWebNode) (webCounter ?: IntArray(1)) else null
+        val activeCounter = activeWebCounter ?: nativeCounter
         val maxDepth = if (isWebNode) WEB_MAX_DEPTH else NATIVE_MAX_DEPTH
         val maxNodes = if (isWebNode) WEB_MAX_NODES else NATIVE_MAX_NODES
         val maxChildren = if (isWebNode) WEB_MAX_CHILDREN else NATIVE_MAX_CHILDREN
 
-        if (depth > maxDepth || counter[0] >= maxNodes) return null
+        if (effectiveDepth > maxDepth || activeCounter[0] >= maxNodes) return null
 
         // Skip Chrome/browser toolbar and chrome subtrees before traversing so WebView article nodes aren't starved,
         // while capturing the visible non-focused browser URL from url_bar/location_bar/omnibox if present.
@@ -234,36 +308,30 @@ object AccessibilityNodeSnapshotter {
             }
         }
 
-        counter[0]++
+        activeCounter[0]++
 
-        val extras = runCatching { node.extras }.getOrNull()
-        val roleDesc = readStringExtra(extras, "AccessibilityNodeInfo.roleDescription")
-        val chromeRole = readStringExtra(extras, "AccessibilityNodeInfo.chromeRole")
-        val cssDisplay = readStringExtra(extras, "AccessibilityNodeInfo.cssDisplay")
-        val targetUrl = readStringExtra(extras, "AccessibilityNodeInfo.targetUrl")
-        val clickableScore = readIntExtra(extras, "AccessibilityNodeInfo.clickableScore")
-        val hasImage = readBooleanExtra(extras, "AccessibilityNodeInfo.hasImage")
-        val offscreen = readBooleanExtra(extras, "AccessibilityNodeInfo.offscreen")
-        val unclippedTop = readIntExtra(extras, "AccessibilityNodeInfo.unclippedTop")
-        val unclippedBottom = readIntExtra(extras, "AccessibilityNodeInfo.unclippedBottom")
-
-        val rect = Rect()
-        node.getBoundsInScreen(rect)
-        if (unclippedTop != null) rect.top = unclippedTop
-        if (unclippedBottom != null) rect.bottom = unclippedBottom
-        rect.sort()
+        val extras = node.readExtras()
+        val rawBounds = node.getBoundsInScreen()
+        val rawTop = extras.unclippedTop ?: rawBounds.top
+        val rawBottom = extras.unclippedBottom ?: rawBounds.bottom
+        val sortedBounds = RectBounds(
+            left = minOf(rawBounds.left, rawBounds.right),
+            top = minOf(rawTop, rawBottom),
+            right = maxOf(rawBounds.left, rawBounds.right),
+            bottom = maxOf(rawTop, rawBottom),
+        )
 
         val childCount = node.childCount.coerceIn(0, maxChildren)
         val children = if (childCount > 0) {
             val list = ArrayList<DistillerNode>(childCount)
             for (i in 0 until childCount) {
-                val cap = if (isWebNode) WEB_MAX_NODES else maxNodes
-                if (counter[0] >= cap) break
+                if (activeCounter[0] >= maxNodes) break
                 val child = node.getChild(i) ?: continue
-                convertNode(
+                convertNodeSource(
                     node = child,
-                    depth = depth + 1,
-                    counter = counter,
+                    depth = effectiveDepth + 1,
+                    nativeCounter = nativeCounter,
+                    webCounter = activeWebCounter,
                     inWebView = isWebNode,
                     visited = visited,
                     capturedBrowserUrl = capturedBrowserUrl,
@@ -274,36 +342,79 @@ object AccessibilityNodeSnapshotter {
             emptyList()
         }
 
-        val headingFlag = node.isHeading
-        val itemCount = node.collectionInfo?.rowCount ?: 0
-
         return DistillerNode(
             className = className,
-            packageName = node.packageName?.toString().orEmpty(),
+            packageName = node.packageName,
             viewIdResourceName = viewId,
-            text = node.text?.toString(),
-            contentDescription = node.contentDescription?.toString(),
-            hintText = node.hintText?.toString(),
-            roleDescription = roleDesc,
-            bounds = RectBounds(rect.left, rect.top, rect.right, rect.bottom),
+            text = node.text,
+            contentDescription = node.contentDescription,
+            hintText = node.hintText,
+            roleDescription = extras.roleDescription,
+            bounds = sortedBounds,
             isVisibleToUser = node.isVisibleToUser,
             isClickable = node.isClickable,
             isEditable = node.isEditable,
             isScrollable = node.isScrollable,
             isCheckable = node.isCheckable,
-            isHeading = headingFlag,
-            collectionItemCount = itemCount,
+            isHeading = node.isHeading,
+            collectionItemCount = node.collectionRowCount,
             children = children,
-            chromeRole = chromeRole,
+            chromeRole = extras.chromeRole,
             isWebContent = isWebNode,
-            cssDisplay = cssDisplay,
-            targetUrl = targetUrl,
-            clickableScore = clickableScore,
-            hasImage = hasImage,
-            offscreen = offscreen,
-            unclippedTop = unclippedTop,
-            unclippedBottom = unclippedBottom,
+            cssDisplay = extras.cssDisplay,
+            targetUrl = extras.targetUrl,
+            clickableScore = extras.clickableScore,
+            hasImage = extras.hasImage,
+            offscreen = extras.offscreen,
+            unclippedTop = extras.unclippedTop,
+            unclippedBottom = extras.unclippedBottom,
         )
+    }
+
+    private class FrameworkNodeSource(
+        private val info: AccessibilityNodeInfo,
+    ) : SnapshotNodeSource {
+        override val identityKey: Any get() = info
+        override val windowId: Int get() = info.windowId
+        override val className: String get() = info.className?.toString().orEmpty()
+        override val packageName: String get() = info.packageName?.toString().orEmpty()
+        override val viewIdResourceName: String get() = info.viewIdResourceName.orEmpty()
+        override val text: String? get() = info.text?.toString()
+        override val contentDescription: String? get() = info.contentDescription?.toString()
+        override val hintText: String? get() = info.hintText?.toString()
+        override val isVisibleToUser: Boolean get() = info.isVisibleToUser
+        override val isFocused: Boolean get() = info.isFocused
+        override val isClickable: Boolean get() = info.isClickable
+        override val isEditable: Boolean get() = info.isEditable
+        override val isScrollable: Boolean get() = info.isScrollable
+        override val isCheckable: Boolean get() = info.isCheckable
+        override val isHeading: Boolean get() = info.isHeading
+        override val collectionRowCount: Int get() = info.collectionInfo?.rowCount ?: 0
+        override val hasHtmlElementAction: Boolean
+            get() = runCatching {
+                info.actionList.any { it.id == ACTION_NEXT_HTML_ELEMENT_MASK }
+            }.getOrDefault(false)
+        override val childCount: Int get() = info.childCount
+        override fun getChild(index: Int): SnapshotNodeSource? = info.getChild(index)?.let(::FrameworkNodeSource)
+        override fun getBoundsInScreen(): RectBounds {
+            val rect = Rect()
+            info.getBoundsInScreen(rect)
+            return RectBounds(rect.left, rect.top, rect.right, rect.bottom)
+        }
+        override fun readExtras(): SnapshotWebExtras {
+            val extras = runCatching { info.extras }.getOrNull() ?: return SnapshotWebExtras()
+            return SnapshotWebExtras(
+                roleDescription = readStringExtra(extras, "AccessibilityNodeInfo.roleDescription"),
+                chromeRole = readStringExtra(extras, "AccessibilityNodeInfo.chromeRole"),
+                cssDisplay = readStringExtra(extras, "AccessibilityNodeInfo.cssDisplay"),
+                targetUrl = readStringExtra(extras, "AccessibilityNodeInfo.targetUrl"),
+                clickableScore = readIntExtra(extras, "AccessibilityNodeInfo.clickableScore"),
+                hasImage = readBooleanExtra(extras, "AccessibilityNodeInfo.hasImage"),
+                offscreen = readBooleanExtra(extras, "AccessibilityNodeInfo.offscreen"),
+                unclippedTop = readIntExtra(extras, "AccessibilityNodeInfo.unclippedTop"),
+                unclippedBottom = readIntExtra(extras, "AccessibilityNodeInfo.unclippedBottom"),
+            )
+        }
     }
 
     @Suppress("DEPRECATION")

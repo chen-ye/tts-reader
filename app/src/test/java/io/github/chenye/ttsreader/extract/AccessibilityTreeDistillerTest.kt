@@ -699,4 +699,781 @@ class AccessibilityTreeDistillerTest {
         val result = AccessibilityTreeDistiller.distill(listOf(root))
         assertTrue(result.collapsedSectionsDetected)
     }
+
+    @Test
+    fun unblocksComposeViewFactoryHolderWebViewWhilePruningEmptyPanesAndInvisibleNativeSubtrees() {
+        val hiddenListPane = DistillerNode(
+            className = "android.view.View",
+            viewIdResourceName = "me.ash.reader:id/list_pane",
+            bounds = RectBounds(0, 0, 0, 0),
+            isVisibleToUser = true,
+            children = listOf(
+                DistillerNode(
+                    className = "androidx.compose.ui.viewinterop.ViewFactoryHolder",
+                    isVisibleToUser = false,
+                    bounds = RectBounds(0, 0, 0, 0),
+                    children = listOf(
+                        DistillerNode(
+                            className = "android.webkit.WebView",
+                            isWebContent = true,
+                            bounds = RectBounds(0, 0, 0, 0),
+                            children = listOf(
+                                DistillerNode(
+                                    chromeRole = "paragraph",
+                                    isWebContent = true,
+                                    text = "Collapsed zero-dp list pane web content that must stay pruned.",
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val hiddenNativeSubtree = DistillerNode(
+            className = "android.view.View",
+            isVisibleToUser = false,
+            bounds = RectBounds(0, 200, 1080, 800),
+            children = listOf(
+                DistillerNode(
+                    className = "android.widget.TextView",
+                    isVisibleToUser = false,
+                    text = "Invisible native drawer item that has no WebView descendant.",
+                    bounds = RectBounds(40, 220, 1000, 300),
+                ),
+            ),
+        )
+
+        val emptyBoundsWebViewWrapper = DistillerNode(
+            className = "androidx.compose.ui.viewinterop.ViewFactoryHolder",
+            isVisibleToUser = false,
+            bounds = RectBounds(0, 200, 1080, 2200),
+            children = listOf(
+                DistillerNode(
+                    className = "android.webkit.WebView",
+                    isWebContent = true,
+                    bounds = RectBounds(0, 200, 0, 200),
+                    children = listOf(
+                        DistillerNode(
+                            chromeRole = "paragraph",
+                            isWebContent = true,
+                            text = "Exiting empty-bounds WebView content that must stay pruned.",
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val readYouComposeRoot = DistillerNode(
+            className = "androidx.compose.ui.platform.AndroidComposeView",
+            bounds = RectBounds(0, 0, 1080, 2400),
+            children = listOf(
+                hiddenListPane,
+                hiddenNativeSubtree,
+                emptyBoundsWebViewWrapper,
+                DistillerNode(
+                    className = "android.view.View",
+                    viewIdResourceName = "ReadingPage",
+                    bounds = RectBounds(0, 100, 1080, 2400),
+                    children = listOf(
+                        DistillerNode(
+                            className = "android.view.View",
+                            isScrollable = true,
+                            bounds = RectBounds(0, 100, 1080, 2400),
+                            children = listOf(
+                                DistillerNode(
+                                    className = "androidx.compose.ui.viewinterop.ViewFactoryHolder",
+                                    isVisibleToUser = false,
+                                    text = "Hidden ViewFactoryHolder wrapper label",
+                                    bounds = RectBounds(0, 180, 1080, 2320),
+                                    children = listOf(
+                                        DistillerNode(
+                                            className = "android.widget.TextView",
+                                            isVisibleToUser = false,
+                                            text = "Invisible sibling inside ViewFactoryHolder.",
+                                            bounds = RectBounds(0, 180, 1080, 240),
+                                        ),
+                                        DistillerNode(
+                                            className = "android.webkit.WebView",
+                                            isVisibleToUser = true,
+                                            isWebContent = true,
+                                            bounds = RectBounds(0, 180, 1080, 2320),
+                                            children = listOf(
+                                                DistillerNode(
+                                                    className = "android.view.View",
+                                                    chromeRole = "rootWebArea",
+                                                    isWebContent = true,
+                                                    children = listOf(
+                                                        DistillerNode(
+                                                            className = "android.view.View",
+                                                            chromeRole = "main",
+                                                            isWebContent = true,
+                                                            children = listOf(
+                                                                DistillerNode(
+                                                                    className = "android.view.View",
+                                                                    chromeRole = "article",
+                                                                    isWebContent = true,
+                                                                    children = listOf(
+                                                                        DistillerNode(
+                                                                            chromeRole = "heading",
+                                                                            isHeading = true,
+                                                                            text = "ReadYou Compose Article Title",
+                                                                        ),
+                                                                        DistillerNode(
+                                                                            chromeRole = "paragraph",
+                                                                            text = "Compose ViewFactoryHolder marks itself invisible to accessibility while hosting a visible WebView child.",
+                                                                        ),
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val result = AccessibilityTreeDistiller.distill(listOf(readYouComposeRoot))
+        assertEquals("ReadYou Compose Article Title", result.title)
+        assertEquals(2, result.blocks.size)
+        assertEquals(
+            "Compose ViewFactoryHolder marks itself invisible to accessibility while hosting a visible WebView child.",
+            result.blocks[1].text,
+        )
+        assertTrue(result.blocks.none { it.text.contains("Collapsed zero-dp") })
+        assertTrue(result.blocks.none { it.text.contains("Invisible native drawer") })
+        assertTrue(result.blocks.none { it.text.contains("Exiting empty-bounds") })
+        assertTrue(result.blocks.none { it.text.contains("Hidden ViewFactoryHolder") })
+        assertTrue(result.blocks.none { it.text.contains("Invisible sibling inside") })
+    }
+
+    @Test
+    fun mergeInlineRunsDoesNotPromoteLinkRoleOntoNonLinkProseBlocks() {
+        val leadingLinkDiv1 = DistillerNode(
+            className = "android.view.View",
+            chromeRole = "genericContainer",
+            cssDisplay = "block",
+            isWebContent = true,
+            bounds = RectBounds(40, 200, 1040, 280),
+            children = listOf(
+                DistillerNode(
+                    className = "android.view.View",
+                    chromeRole = "link",
+                    cssDisplay = "inline",
+                    isClickable = true,
+                    bounds = RectBounds(40, 200, 130, 240),
+                    children = listOf(
+                        DistillerNode(chromeRole = "staticText", text = "Alice"),
+                    ),
+                ),
+                DistillerNode(
+                    className = "android.widget.TextView",
+                    chromeRole = "staticText",
+                    cssDisplay = "inline",
+                    text = " wrote a short note.",
+                    bounds = RectBounds(136, 200, 500, 240),
+                ),
+            ),
+        )
+
+        val leadingLinkDiv2 = DistillerNode(
+            className = "android.view.View",
+            chromeRole = "genericContainer",
+            cssDisplay = "block",
+            isWebContent = true,
+            bounds = RectBounds(40, 300, 1040, 380),
+            children = listOf(
+                DistillerNode(
+                    className = "android.view.View",
+                    chromeRole = "link",
+                    cssDisplay = "inline",
+                    isClickable = true,
+                    bounds = RectBounds(40, 300, 110, 340),
+                    children = listOf(
+                        DistillerNode(chromeRole = "staticText", text = "Bob"),
+                    ),
+                ),
+                DistillerNode(
+                    className = "android.widget.TextView",
+                    chromeRole = "staticText",
+                    cssDisplay = "inline",
+                    text = " replied to it.",
+                    bounds = RectBounds(116, 300, 420, 340),
+                ),
+            ),
+        )
+
+        val root = DistillerNode(
+            className = "android.webkit.WebView",
+            isWebContent = true,
+            children = listOf(
+                DistillerNode(
+                    className = "android.view.View",
+                    chromeRole = "genericContainer",
+                    isWebContent = true,
+                    children = listOf(
+                        leadingLinkDiv1,
+                        DistillerNode(chromeRole = "heading", isHeading = true, text = "Follow-up"),
+                        leadingLinkDiv2,
+                    ),
+                ),
+            ),
+        )
+
+        val result = AccessibilityTreeDistiller.distill(listOf(root))
+        assertEquals(3, result.blocks.size)
+        assertEquals("Alice wrote a short note.", result.blocks[0].text)
+        assertEquals("Follow-up", result.blocks[1].text)
+        assertEquals("Bob replied to it.", result.blocks[2].text)
+    }
+
+    @Test
+    fun joinsBionicReadingIntraWordInlineRunsWithoutMidWordSpaces() {
+        val root = DistillerNode(
+            className = "android.webkit.WebView",
+            isWebContent = true,
+            children = listOf(
+                DistillerNode(
+                    className = "android.view.View",
+                    chromeRole = "article",
+                    isWebContent = true,
+                    children = listOf(
+                        DistillerNode(
+                            className = "android.view.View",
+                            chromeRole = "paragraph",
+                            isWebContent = true,
+                            bounds = RectBounds(48, 300, 900, 360),
+                            children = listOf(
+                                DistillerNode(
+                                    className = "android.view.View",
+                                    cssDisplay = "inline",
+                                    bounds = RectBounds(48, 300, 185, 350),
+                                    children = listOf(
+                                        DistillerNode(
+                                            className = "android.view.View",
+                                            cssDisplay = "inline",
+                                            bounds = RectBounds(48, 300, 92, 350),
+                                            children = listOf(
+                                                DistillerNode(
+                                                    chromeRole = "staticText",
+                                                    text = "Re",
+                                                    bounds = RectBounds(48, 300, 92, 350),
+                                                ),
+                                            ),
+                                        ),
+                                        DistillerNode(
+                                            className = "android.view.View",
+                                            cssDisplay = "inline",
+                                            bounds = RectBounds(92, 300, 185, 350),
+                                            children = listOf(
+                                                DistillerNode(
+                                                    chromeRole = "staticText",
+                                                    text = "adYou",
+                                                    bounds = RectBounds(92, 300, 185, 350),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                                DistillerNode(
+                                    chromeRole = "staticText",
+                                    text = " formats ",
+                                    bounds = RectBounds(185, 300, 320, 350),
+                                ),
+                                DistillerNode(
+                                    className = "android.view.View",
+                                    cssDisplay = "inline",
+                                    bounds = RectBounds(320, 300, 440, 350),
+                                    children = listOf(
+                                        DistillerNode(
+                                            chromeRole = "staticText",
+                                            text = "Bio",
+                                            bounds = RectBounds(320, 300, 368, 350),
+                                        ),
+                                        DistillerNode(
+                                            chromeRole = "staticText",
+                                            text = "nic",
+                                            bounds = RectBounds(367, 300, 440, 350),
+                                        ),
+                                    ),
+                                ),
+                                DistillerNode(
+                                    chromeRole = "staticText",
+                                    text = " ",
+                                ),
+                                DistillerNode(
+                                    chromeRole = "staticText",
+                                    text = "words.",
+                                    bounds = RectBounds(440, 300, 560, 350),
+                                ),
+                            ),
+                        ),
+                        DistillerNode(
+                            className = "android.view.View",
+                            chromeRole = "genericContainer",
+                            cssDisplay = "block",
+                            isWebContent = true,
+                            bounds = RectBounds(48, 400, 900, 460),
+                            children = listOf(
+                                DistillerNode(
+                                    chromeRole = "staticText",
+                                    cssDisplay = "inline",
+                                    text = "Sp",
+                                    bounds = RectBounds(48, 400, 88, 450),
+                                ),
+                                DistillerNode(
+                                    chromeRole = "staticText",
+                                    cssDisplay = "inline",
+                                    text = "lit",
+                                    bounds = RectBounds(88, 400, 140, 450),
+                                ),
+                                DistillerNode(
+                                    chromeRole = "staticText",
+                                    text = " ",
+                                ),
+                                DistillerNode(
+                                    chromeRole = "staticText",
+                                    cssDisplay = "inline",
+                                    text = "runs",
+                                    bounds = RectBounds(150, 400, 230, 450),
+                                ),
+                                DistillerNode(
+                                    chromeRole = "staticText",
+                                    cssDisplay = "inline",
+                                    text = "stay",
+                                    bounds = RectBounds(238, 400, 310, 450),
+                                ),
+                                DistillerNode(
+                                    chromeRole = "staticText",
+                                    cssDisplay = "inline",
+                                    text = "clear.",
+                                    bounds = RectBounds(318, 400, 410, 450),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val result = AccessibilityTreeDistiller.distill(listOf(root))
+        assertEquals(2, result.blocks.size)
+        assertEquals("ReadYou formats Bionic words.", result.blocks[0].text)
+        assertEquals("Split runs stay clear.", result.blocks[1].text)
+    }
+
+    @Test
+    fun negativeIdRegexAnchorsAdTokensWithoutCollidingOnLegitimateWords() {
+        val benignIds = listOf(
+            "com.example:id/read_more",
+            "com.example:id/lead_body",
+            "com.example:id/thread_content",
+            "com.example:id/head_section",
+            "com.example:id/feeds_list",
+            "com.example:id/header",
+            "com.example:id/shadow",
+            "com.example:id/loader",
+            "com.example:id/readMore",
+            "com.example:id/threadContent",
+            "com.example:id/headSection",
+            "com.example:id/ADDRESS_FIELD",
+            "com.example:id/ADAPTER_CONTAINER",
+            "com.example:id/ADMIN_SECTION",
+            "com.example:id/read_view",
+            "com.example:id/head_container",
+        )
+        val adIds = listOf(
+            "com.example:id/ad_banner",
+            "com.example:id/ads_box",
+            "com.example:id/top-ad",
+            "com.example:id/ad-slot",
+            "com.example:id/google_ads",
+            "com.example:id/adBanner",
+            "com.example:id/topAd",
+            "com.example:id/googleAds",
+            "com.example:id/ADSHeader",
+            "com.example:id/ADHeader",
+            "com.example:id/ad_view",
+            "com.example:id/ad_container",
+        )
+
+        for (benignId in benignIds) {
+            val mainArticle = DistillerNode(
+                className = "android.widget.LinearLayout",
+                viewIdResourceName = "com.example:id/article_content",
+                bounds = RectBounds(0, 120, 1080, 1300),
+                children = List(6) { idx ->
+                    DistillerNode(
+                        className = "android.widget.TextView",
+                        text = "Main article paragraph $idx with detailed engineering reporting and proper punctuation.",
+                    )
+                },
+            )
+            val benignSection = DistillerNode(
+                className = "android.widget.LinearLayout",
+                viewIdResourceName = benignId,
+                bounds = RectBounds(0, 1320, 1080, 1700),
+                children = listOf(
+                    DistillerNode(
+                        className = "android.widget.TextView",
+                        text = "Legitimate prose inside $benignId with complete sentences.",
+                    ),
+                    DistillerNode(
+                        className = "android.widget.TextView",
+                        text = "Second sentence block inside $benignId for sibling merge check.",
+                    ),
+                ),
+            )
+            val adSection = DistillerNode(
+                className = "android.widget.LinearLayout",
+                viewIdResourceName = "com.example:id/top-ad",
+                bounds = RectBounds(0, 1720, 1080, 2100),
+                children = listOf(
+                    DistillerNode(
+                        className = "android.widget.TextView",
+                        text = "Promotional sponsor copy inside top-ad that should be excluded.",
+                    ),
+                    DistillerNode(
+                        className = "android.widget.TextView",
+                        text = "Second promotional sponsor block inside top-ad for verification.",
+                    ),
+                ),
+            )
+            val root = DistillerNode(
+                className = "android.widget.FrameLayout",
+                children = listOf(mainArticle, benignSection, adSection),
+            )
+            val result = AccessibilityTreeDistiller.distill(listOf(root))
+            assertTrue("Expected main article prose to be kept", result.blocks.any { it.text.contains("Main article paragraph") })
+            assertTrue("Expected $benignId prose to be kept", result.blocks.any { it.text.contains(benignId) })
+            assertTrue("Expected top-ad prose to be excluded vs $benignId", result.blocks.none { it.text.contains("top-ad") })
+        }
+
+        for (adId in adIds) {
+            val proseSection = DistillerNode(
+                className = "android.widget.LinearLayout",
+                viewIdResourceName = "com.example:id/article_content",
+                bounds = RectBounds(0, 120, 1080, 1300),
+                children = List(6) { idx ->
+                    DistillerNode(
+                        className = "android.widget.TextView",
+                        text = "Primary prose block $idx with enough sentence detail to win cleanly against ad slots.",
+                    )
+                },
+            )
+            val adSection = DistillerNode(
+                className = "android.widget.LinearLayout",
+                viewIdResourceName = adId,
+                bounds = RectBounds(0, 1320, 1080, 1800),
+                children = listOf(
+                    DistillerNode(
+                        className = "android.widget.TextView",
+                        text = "Sponsored unit for $adId that negativeIdRegex must exclude.",
+                    ),
+                    DistillerNode(
+                        className = "android.widget.TextView",
+                        text = "Second sponsored unit for $adId so container is not collapsed.",
+                    ),
+                ),
+            )
+            val root = DistillerNode(
+                className = "android.widget.FrameLayout",
+                children = listOf(proseSection, adSection),
+            )
+            val result = AccessibilityTreeDistiller.distill(listOf(root))
+            assertTrue("Expected primary prose to win over $adId", result.blocks.any { it.text.contains("Primary prose block") })
+            assertTrue("Expected $adId to be excluded", result.blocks.none { it.text.contains(adId) })
+        }
+    }
+
+    @Test
+    fun prunesInvisibleWrapperHostingInvisibleWebViewAndOffscreenPagerWebView() {
+        val exitingAnimatedContentWrapper = DistillerNode(
+            className = "androidx.compose.ui.viewinterop.ViewFactoryHolder",
+            isVisibleToUser = false,
+            bounds = RectBounds(0, 180, 1080, 2320),
+            children = listOf(
+                DistillerNode(
+                    className = "android.webkit.WebView",
+                    isVisibleToUser = false,
+                    isWebContent = true,
+                    bounds = RectBounds(0, 180, 1080, 2320),
+                    children = listOf(
+                        DistillerNode(
+                            chromeRole = "article",
+                            isWebContent = true,
+                            isVisibleToUser = false,
+                            children = listOf(
+                                DistillerNode(
+                                    chromeRole = "paragraph",
+                                    isWebContent = true,
+                                    isVisibleToUser = false,
+                                    text = "Exiting AnimatedContent WebView paragraph that must be pruned.",
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val offscreenPagerWebView = DistillerNode(
+            className = "android.webkit.WebView",
+            isVisibleToUser = false,
+            isWebContent = true,
+            bounds = RectBounds(0, 180, 1080, 2320),
+            children = listOf(
+                DistillerNode(
+                    chromeRole = "article",
+                    isWebContent = true,
+                    isVisibleToUser = false,
+                    children = listOf(
+                        DistillerNode(
+                            chromeRole = "paragraph",
+                            isWebContent = true,
+                            isVisibleToUser = false,
+                            text = "Offscreen ViewPager2 WebView article that must not leak into current page.",
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val activePagerWebView = DistillerNode(
+            className = "android.webkit.WebView",
+            isVisibleToUser = true,
+            isWebContent = true,
+            bounds = RectBounds(0, 180, 1080, 2320),
+            children = listOf(
+                DistillerNode(
+                    chromeRole = "article",
+                    isWebContent = true,
+                    isVisibleToUser = true,
+                    children = listOf(
+                        DistillerNode(
+                            chromeRole = "heading",
+                            isHeading = true,
+                            isWebContent = true,
+                            text = "Active Pager Article",
+                        ),
+                        DistillerNode(
+                            chromeRole = "paragraph",
+                            isWebContent = true,
+                            isVisibleToUser = true,
+                            text = "Visible active WebView lead paragraph in ViewPager2.",
+                        ),
+                        DistillerNode(
+                            chromeRole = "paragraph",
+                            isWebContent = true,
+                            isVisibleToUser = false,
+                            bounds = RectBounds(48, 2500, 1032, 2800),
+                            text = "Offscreen web descendant inside active WebView must remain kept.",
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val viewPager = DistillerNode(
+            className = "androidx.viewpager2.widget.ViewPager2",
+            isVisibleToUser = true,
+            bounds = RectBounds(0, 180, 1080, 2320),
+            children = listOf(offscreenPagerWebView, activePagerWebView),
+        )
+
+        val root = DistillerNode(
+            className = "android.widget.FrameLayout",
+            bounds = RectBounds(0, 0, 1080, 2400),
+            children = listOf(exitingAnimatedContentWrapper, viewPager),
+        )
+
+        val result = AccessibilityTreeDistiller.distill(listOf(root))
+        assertEquals("Active Pager Article", result.title)
+        assertEquals(3, result.blocks.size)
+        assertTrue(result.blocks.none { it.text.contains("Exiting AnimatedContent") })
+        assertTrue(result.blocks.none { it.text.contains("Offscreen ViewPager2") })
+        assertTrue(result.blocks.any { it.text.contains("Visible active WebView lead paragraph") })
+        assertTrue(result.blocks.any { it.text.contains("Offscreen web descendant inside active WebView") })
+    }
+
+    @Test
+    fun tracksLastPartAndLastRunBoundsOnMultiLineWrappedProse() {
+        // On line 1, text reaches x=880. On line 2:
+        // - "Bio" (48..120) and "nic" (120..200) touch and must join without a space ("Bionic").
+        // - "gap" (215..300) and "aligned" (880..990) have a wide horizontal gap on line 2,
+        //   even though aligned.left == line 1's right edge (880); they must NOT falsely join.
+        val multiLineParagraph = DistillerNode(
+            className = "android.view.View",
+            chromeRole = "paragraph",
+            isWebContent = true,
+            bounds = RectBounds(48, 300, 1020, 420),
+            children = listOf(
+                DistillerNode(
+                    chromeRole = "staticText",
+                    text = "Wrapped line one reaches far right",
+                    bounds = RectBounds(48, 300, 880, 350),
+                ),
+                DistillerNode(
+                    chromeRole = "staticText",
+                    text = "Bio",
+                    bounds = RectBounds(48, 360, 120, 410),
+                ),
+                DistillerNode(
+                    chromeRole = "staticText",
+                    text = "nic",
+                    bounds = RectBounds(120, 360, 200, 410),
+                ),
+                DistillerNode(
+                    chromeRole = "staticText",
+                    text = "gap",
+                    bounds = RectBounds(215, 360, 300, 410),
+                ),
+                DistillerNode(
+                    chromeRole = "staticText",
+                    text = "aligned",
+                    bounds = RectBounds(880, 360, 990, 410),
+                ),
+                DistillerNode(
+                    chromeRole = "staticText",
+                    text = "end.",
+                    bounds = RectBounds(1000, 360, 1050, 410),
+                ),
+            ),
+        )
+
+        val multiLineGenericContainer = DistillerNode(
+            className = "android.view.View",
+            chromeRole = "genericContainer",
+            cssDisplay = "block",
+            isWebContent = true,
+            bounds = RectBounds(48, 500, 1020, 620),
+            children = listOf(
+                DistillerNode(
+                    chromeRole = "staticText",
+                    cssDisplay = "inline",
+                    text = "Generic line one reaches far right",
+                    bounds = RectBounds(48, 500, 880, 550),
+                ),
+                DistillerNode(
+                    chromeRole = "staticText",
+                    cssDisplay = "inline",
+                    text = "Sp",
+                    bounds = RectBounds(48, 560, 96, 610),
+                ),
+                DistillerNode(
+                    chromeRole = "staticText",
+                    cssDisplay = "inline",
+                    text = "lit",
+                    bounds = RectBounds(96, 560, 150, 610),
+                ),
+                DistillerNode(
+                    chromeRole = "staticText",
+                    cssDisplay = "inline",
+                    text = "wide",
+                    bounds = RectBounds(165, 560, 250, 610),
+                ),
+                DistillerNode(
+                    chromeRole = "staticText",
+                    cssDisplay = "inline",
+                    text = "edge.",
+                    bounds = RectBounds(880, 560, 960, 610),
+                ),
+            ),
+        )
+
+        val root = DistillerNode(
+            className = "android.webkit.WebView",
+            isWebContent = true,
+            bounds = RectBounds(0, 200, 1080, 1000),
+            children = listOf(
+                DistillerNode(
+                    className = "android.view.View",
+                    chromeRole = "article",
+                    isWebContent = true,
+                    bounds = RectBounds(48, 280, 1020, 700),
+                    children = listOf(multiLineParagraph, multiLineGenericContainer),
+                ),
+            ),
+        )
+
+        val result = AccessibilityTreeDistiller.distill(listOf(root))
+        assertEquals(2, result.blocks.size)
+        assertEquals(
+            "Wrapped line one reaches far right Bionic gap aligned end.",
+            result.blocks[0].text,
+        )
+        assertEquals(
+            "Generic line one reaches far right Split wide edge.",
+            result.blocks[1].text,
+        )
+    }
+
+    @Test
+    fun preservesTrailingWhitespaceOnlyChildAcrossWrapperCollapse() {
+        val root = DistillerNode(
+            className = "android.webkit.WebView",
+            isWebContent = true,
+            bounds = RectBounds(0, 200, 1080, 800),
+            children = listOf(
+                DistillerNode(
+                    className = "android.view.View",
+                    chromeRole = "genericContainer",
+                    cssDisplay = "block",
+                    isWebContent = true,
+                    bounds = RectBounds(48, 300, 900, 360),
+                    children = listOf(
+                        DistillerNode(
+                            className = "android.view.View",
+                            bounds = RectBounds(48, 300, 140, 350),
+                            children = listOf(
+                                DistillerNode(
+                                    chromeRole = "staticText",
+                                    cssDisplay = "inline",
+                                    text = "hello",
+                                    bounds = RectBounds(48, 300, 140, 350),
+                                ),
+                                DistillerNode(
+                                    chromeRole = "staticText",
+                                    text = " ",
+                                ),
+                            ),
+                        ),
+                        DistillerNode(
+                            chromeRole = "staticText",
+                            cssDisplay = "inline",
+                            text = "world",
+                            bounds = RectBounds(140, 300, 240, 350),
+                        ),
+                        DistillerNode(
+                            className = "android.view.View",
+                            bounds = RectBounds(240, 300, 320, 350),
+                            children = listOf(
+                                DistillerNode(
+                                    chromeRole = "staticText",
+                                    text = " ",
+                                ),
+                                DistillerNode(
+                                    chromeRole = "staticText",
+                                    cssDisplay = "inline",
+                                    text = "today.",
+                                    bounds = RectBounds(240, 300, 320, 350),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val result = AccessibilityTreeDistiller.distill(listOf(root))
+        assertEquals(1, result.blocks.size)
+        assertEquals("hello world today.", result.blocks.first().text)
+    }
 }

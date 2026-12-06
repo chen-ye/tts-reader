@@ -45,6 +45,9 @@ data class DistillerNode(
     val unclippedTop: Int? = null,
     val unclippedBottom: Int? = null,
     internal val linkCharCount: Int = 0,
+    internal val hadLeadingWhitespace: Boolean = false,
+    internal val hadTrailingWhitespace: Boolean = false,
+    internal val precededByWhitespaceNode: Boolean = false,
 )
 
 data class DistilledResult(
@@ -179,7 +182,7 @@ object AccessibilityTreeDistiller {
 
     private val excludeIdOrRoleRegex = Regex(
         "(?:toolbar|action_bar(?!_root)|bottom_nav|bottom_bar|tab_bar|tab_layout|navigation_bar|nav_bar|" +
-            "drawer|fab|floating_action|ad_view|ad_container|banner_ad|sponsored|promo|cookie|" +
+            "drawer|fab|floating_action|(?<![a-zA-Z0-9])ad_view|(?<![a-zA-Z0-9])ad_container|banner_ad|sponsored|promo|cookie|" +
             "consent|snackbar|toast|status_bar|search_bar|share_bar|menu_bar|overflow_menu|" +
             "bottom_sheet_handle|skip_button)",
         RegexOption.IGNORE_CASE,
@@ -192,9 +195,11 @@ object AccessibilityTreeDistiller {
     )
 
     private val negativeIdRegex = Regex(
-        "(?:sidebar|footer|related|comment|recommend|suggested|trending|social|" +
-            "subscribe|newsletter|paywall|banner|promo|ad_|ads_)",
-        RegexOption.IGNORE_CASE,
+        "(?i:sidebar|footer|related|comment|recommend|suggested|trending|social|" +
+            "subscribe|newsletter|paywall|banner|promo)|" +
+            "(?<![a-zA-Z0-9])(?i:ads?)(?![a-zA-Z0-9])|" +
+            "(?<![a-zA-Z0-9])(?:[Aa]ds?(?=[A-Z])|ADS?(?=[A-Z][a-z]))|" +
+            "(?<=[a-z0-9])Ads?(?![a-z])",
     )
 
     private val headingIdRegex = Regex(
@@ -286,7 +291,10 @@ object AccessibilityTreeDistiller {
         }
 
         // Pass 1: Prune controls/invisible nodes, assemble prose blocks & inline runs, collapse wrappers
-        val prunedStep1 = roots.mapNotNull { pruneAndNormalize(it, inWebContent = false) }
+        val webDescendantMemo = IdentityHashMap<DistillerNode, Boolean>()
+        val prunedStep1 = roots.mapNotNull {
+            pruneAndNormalize(it, inWebContent = false, webDescendantMemo = webDescendantMemo)
+        }
         if (prunedStep1.isEmpty()) {
             return DistilledResult(
                 title = null,
@@ -387,9 +395,51 @@ object AccessibilityTreeDistiller {
         return false
     }
 
+    private fun hasValidWebViewDescendant(
+        node: DistillerNode,
+        memo: IdentityHashMap<DistillerNode, Boolean>,
+    ): Boolean {
+        memo[node]?.let { return it }
+        val result = computeHasValidWebViewDescendant(node, memo)
+        memo[node] = result
+        return result
+    }
+
+    private fun computeHasValidWebViewDescendant(
+        node: DistillerNode,
+        memo: IdentityHashMap<DistillerNode, Boolean>,
+    ): Boolean {
+        if (node.bounds.isEmpty) return false
+        if (node.packageName in excludedPackages) return false
+        if (node.isEditable || node.isCheckable) return false
+        val simpleClass = node.className.substringAfterLast('.')
+        if (simpleClass in controlClassSuffixes) return false
+        if (isImageOnlyNode(node)) return false
+        val role = node.chromeRole
+        if (role != null && (role in webNoiseChromeRoles || role in citationChromeRoles)) return false
+
+        val isSemanticContent = role in proseBlockChromeRoles ||
+            role in setOf("article", "main") ||
+            positiveIdRegex.containsMatchIn(node.viewIdResourceName)
+        if (!isSemanticContent && (
+                excludeIdOrRoleRegex.containsMatchIn(node.viewIdResourceName) ||
+                    (!node.roleDescription.isNullOrBlank() && excludeIdOrRoleRegex.containsMatchIn(node.roleDescription))
+                )
+        ) {
+            return false
+        }
+
+        if (node.isWebContent || simpleClass == "WebView" || !role.isNullOrBlank()) {
+            return node.isVisibleToUser
+        }
+
+        return node.children.any { hasValidWebViewDescendant(it, memo) }
+    }
+
     private fun pruneAndNormalize(
         node: DistillerNode,
         inWebContent: Boolean,
+        webDescendantMemo: IdentityHashMap<DistillerNode, Boolean>,
     ): DistillerNode? {
         val simpleClass = node.className.substringAfterLast('.')
         val nowInWeb = inWebContent ||
@@ -397,8 +447,19 @@ object AccessibilityTreeDistiller {
             simpleClass == "WebView" ||
             !node.chromeRole.isNullOrBlank()
 
-        // Inside WebView subtrees, offscreen paragraphs often have isVisibleToUser = false or clipped bounds.
-        if (!nowInWeb && (!node.isVisibleToUser || node.bounds.isEmpty)) return null
+        // Empty-bounds native nodes (e.g., collapsed 0.dp panes like ReadYou's hidden listPane)
+        // and empty-bounds WebView roots are pruned before entering web content.
+        if (!inWebContent && node.bounds.isEmpty) return null
+
+        // Do not enter invisible/exiting/offscreen-pager WebView roots; once inside web content,
+        // offscreen web descendants (isVisibleToUser = false or clipped bounds) remain kept.
+        if (!inWebContent && nowInWeb && !node.isVisibleToUser) return null
+
+        // Outside WebView, Compose AndroidViewHolder / ViewFactoryHolder sets isVisibleToUser = false
+        // while holding non-empty bounds and a visible WebView child; allow only genuine WebView-hosting wrappers through.
+        if (!nowInWeb && !node.isVisibleToUser && !hasValidWebViewDescendant(node, webDescendantMemo)) {
+            return null
+        }
         if (node.packageName in excludedPackages) return null
         if (node.isEditable || node.isCheckable) return null
         if (simpleClass in controlClassSuffixes) return null
@@ -433,6 +494,8 @@ object AccessibilityTreeDistiller {
                         isClickable = node.isClickable && !heading,
                         isWebContent = nowInWeb,
                         linkCharCount = assembled.linkChars,
+                        hadLeadingWhitespace = assembled.hadLeadingWhitespace,
+                        hadTrailingWhitespace = assembled.hadTrailingWhitespace,
                     )
                 }
             }
@@ -449,21 +512,62 @@ object AccessibilityTreeDistiller {
         if (isInlineContainer) {
             val assembled = collectInlineBlockResult(node, insideHeading = false)
             if (assembled != null && !inlineBoilerplateNoiseRegex.matches(assembled.text)) {
+                val resolvedBounds = if (!assembled.bounds.isEmpty && (node.bounds.isEmpty || assembled.bounds.area < node.bounds.area)) {
+                    assembled.bounds
+                } else {
+                    node.bounds
+                }
                 return node.copy(
                     text = assembled.text,
+                    bounds = resolvedBounds,
                     children = emptyList(),
                     isWebContent = nowInWeb,
                     linkCharCount = assembled.linkChars,
+                    hadLeadingWhitespace = assembled.hadLeadingWhitespace,
+                    hadTrailingWhitespace = assembled.hadTrailingWhitespace,
                 )
             }
             return null
         }
 
-        val normalizedOwnText = effectiveNodeText(node, isStandalone = node.children.isEmpty())
-            ?.let { if (isLikelyHeading(node, it)) cleanHeadingText(it) else it }
-            ?.takeIf { it.isNotEmpty() && !inlineBoilerplateNoiseRegex.matches(it) }
+        val effectiveOwn = if (!nowInWeb && !node.isVisibleToUser) {
+            null
+        } else {
+            effectiveNodeTextWithWhitespace(node, isStandalone = node.children.isEmpty())
+                ?.let { eff ->
+                    val candidateText = if (isLikelyHeading(node, eff.text)) cleanHeadingText(eff.text) else eff.text
+                    if (candidateText.isNotEmpty() && !inlineBoilerplateNoiseRegex.matches(candidateText)) {
+                        eff.copy(text = candidateText)
+                    } else {
+                        null
+                    }
+                }
+        }
+        val normalizedOwnText = effectiveOwn?.text
 
-        val normalizedChildren = node.children.mapNotNull { pruneAndNormalize(it, nowInWeb) }
+        var sawWhitespaceNode = false
+        val normalizedChildren = ArrayList<DistillerNode>(node.children.size)
+        for (rawChild in node.children) {
+            if (isWhitespaceOnlyNode(rawChild)) {
+                sawWhitespaceNode = true
+                continue
+            }
+            val prunedChild = pruneAndNormalize(rawChild, nowInWeb, webDescendantMemo)
+            if (prunedChild != null) {
+                normalizedChildren += if (sawWhitespaceNode) {
+                    sawWhitespaceNode = false
+                    prunedChild.copy(precededByWhitespaceNode = true)
+                } else {
+                    prunedChild
+                }
+            }
+        }
+        if (sawWhitespaceNode && normalizedChildren.isNotEmpty()) {
+            val last = normalizedChildren.last()
+            if (!last.hadTrailingWhitespace) {
+                normalizedChildren[normalizedChildren.lastIndex] = last.copy(hadTrailingWhitespace = true)
+            }
+        }
 
         // Merge consecutive inline text & link runs BEFORE filtering standalone clickable chips
         val mergedChildren = mergeInlineRuns(node, normalizedChildren, nowInWeb)
@@ -487,7 +591,21 @@ object AccessibilityTreeDistiller {
                 role in setOf("article", "main", "rootWebArea") ||
                 simpleClass == "WebView"
             if (!keepWrapper) {
-                return child
+                val preceded = child.precededByWhitespaceNode || node.precededByWhitespaceNode
+                val leading = child.hadLeadingWhitespace || node.hadLeadingWhitespace
+                val trailing = child.hadTrailingWhitespace || node.hadTrailingWhitespace
+                return if (preceded != child.precededByWhitespaceNode ||
+                    leading != child.hadLeadingWhitespace ||
+                    trailing != child.hadTrailingWhitespace
+                ) {
+                    child.copy(
+                        precededByWhitespaceNode = preceded,
+                        hadLeadingWhitespace = leading,
+                        hadTrailingWhitespace = trailing,
+                    )
+                } else {
+                    child
+                }
             }
         }
 
@@ -499,6 +617,8 @@ object AccessibilityTreeDistiller {
             text = normalizedOwnText,
             children = mergedChildren,
             isWebContent = nowInWeb,
+            hadLeadingWhitespace = effectiveOwn?.hadLeadingWhitespace ?: false,
+            hadTrailingWhitespace = effectiveOwn?.hadTrailingWhitespace ?: false,
         )
     }
 
@@ -520,6 +640,9 @@ object AccessibilityTreeDistiller {
     private data class InlineAssembly(
         val text: String,
         val linkChars: Int,
+        val bounds: RectBounds,
+        val hadLeadingWhitespace: Boolean,
+        val hadTrailingWhitespace: Boolean,
     )
 
     private fun collectInlineBlockResult(
@@ -548,18 +671,27 @@ object AccessibilityTreeDistiller {
 
         // Static text nodes already hold the full text; do not duplicate inlineTextBox line-wrap children
         if (role == "staticText") {
-            val own = effectiveNodeText(node, isStandalone = false, preserveCodeTokens = preserveCode)
-            if (!own.isNullOrBlank()) {
+            val own = effectiveNodeTextWithWhitespace(node, isStandalone = false, preserveCodeTokens = preserveCode)
+            if (own != null && own.text.isNotBlank()) {
                 return InlineAssembly(
-                    text = own,
-                    linkChars = if (clickableHere) own.length else 0,
+                    text = own.text,
+                    linkChars = if (clickableHere) own.text.length else 0,
+                    bounds = node.bounds,
+                    hadLeadingWhitespace = own.hadLeadingWhitespace,
+                    hadTrailingWhitespace = own.hadTrailingWhitespace,
                 )
             }
         }
 
         if (node.children.isNotEmpty()) {
             val parts = mutableListOf<InlineAssembly>()
+            val partPrecededByWhitespace = mutableListOf<Boolean>()
+            var sawWhitespaceNode = false
             for (child in node.children) {
+                if (isWhitespaceOnlyNode(child)) {
+                    sawWhitespaceNode = true
+                    continue
+                }
                 val part = collectInlineBlockResult(
                     node = child,
                     insideHeading = insideHeading,
@@ -576,15 +708,32 @@ object AccessibilityTreeDistiller {
                         continue
                     }
                     parts += part
+                    partPrecededByWhitespace += sawWhitespaceNode
+                    sawWhitespaceNode = false
                 }
             }
             if (parts.isNotEmpty()) {
-                var acc = parts.first().text
-                var totalLinkChars = parts.first().linkChars
+                val first = parts.first()
+                var acc = first.text
+                var accBounds = first.bounds
+                var lastPartBounds = first.bounds
+                var accTrailingWhitespace = first.hadTrailingWhitespace
+                var totalLinkChars = first.linkChars
                 for (i in 1 until parts.size) {
                     val p = parts[i]
                     if (insideHeading && acc.equals(p.text, ignoreCase = true)) continue
-                    acc = joinInlineText(acc, p.text)
+                    acc = joinInlineText(
+                        left = acc,
+                        right = p.text,
+                        leftBounds = lastPartBounds,
+                        rightBounds = p.bounds,
+                        leftHadTrailingWhitespace = accTrailingWhitespace,
+                        rightHadLeadingWhitespace = p.hadLeadingWhitespace,
+                        hadWhitespaceBetween = partPrecededByWhitespace[i],
+                    )
+                    accBounds = combineBounds(accBounds, p.bounds)
+                    lastPartBounds = p.bounds
+                    accTrailingWhitespace = p.hadTrailingWhitespace
                     totalLinkChars += p.linkChars
                 }
                 val cleaned = cleanProseString(
@@ -593,22 +742,36 @@ object AccessibilityTreeDistiller {
                     isStandaloneBlock = node.chromeRole in proseBlockChromeRoles,
                 )
                 if (cleaned.isNotEmpty()) {
+                    val resolvedBounds = if (!node.bounds.isEmpty && (accBounds.isEmpty || node.bounds.area < accBounds.area)) {
+                        node.bounds
+                    } else {
+                        accBounds
+                    }
                     return InlineAssembly(
                         text = cleaned,
                         linkChars = totalLinkChars.coerceAtMost(cleaned.length),
+                        bounds = resolvedBounds,
+                        hadLeadingWhitespace = first.hadLeadingWhitespace || partPrecededByWhitespace.first(),
+                        hadTrailingWhitespace = accTrailingWhitespace || sawWhitespaceNode,
                     )
                 }
             }
             return null
         }
 
-        val own = effectiveNodeText(node, isStandalone = node.chromeRole in proseBlockChromeRoles, preserveCodeTokens = preserveCode)
-            ?: return null
-        if (insideHeading && clickableHere && headingAnchorOnlyRegex.matches(own)) return null
-        if (role == "link" && citationRefTextRegex.matches(own)) return null
+        val own = effectiveNodeTextWithWhitespace(
+            node,
+            isStandalone = node.chromeRole in proseBlockChromeRoles,
+            preserveCodeTokens = preserveCode,
+        ) ?: return null
+        if (insideHeading && clickableHere && headingAnchorOnlyRegex.matches(own.text)) return null
+        if (role == "link" && citationRefTextRegex.matches(own.text)) return null
         return InlineAssembly(
-            text = own,
-            linkChars = if (clickableHere) own.length else 0,
+            text = own.text,
+            linkChars = if (clickableHere) own.text.length else 0,
+            bounds = node.bounds,
+            hadLeadingWhitespace = own.hadLeadingWhitespace,
+            hadTrailingWhitespace = own.hadTrailingWhitespace,
         )
     }
 
@@ -621,6 +784,7 @@ object AccessibilityTreeDistiller {
 
         val merged = mutableListOf<DistillerNode>()
         var runBuffer: DistillerNode? = null
+        var lastRunBounds = RectBounds(0, 0, 0, 0)
 
         for (child in children) {
             val isProseBlock = child.chromeRole in proseBlockChromeRoles
@@ -634,9 +798,9 @@ object AccessibilityTreeDistiller {
             if (isInlineTextLeaf && prev != null) {
                 val prevText = prev.text.orEmpty()
                 val childText = child.text.orEmpty()
-                val sameLineSideBySide = !prev.bounds.isEmpty && !child.bounds.isEmpty &&
-                    abs(prev.bounds.top - child.bounds.top) <= 18 &&
-                    child.bounds.left >= prev.bounds.right - 24 &&
+                val sameLineSideBySide = !lastRunBounds.isEmpty && !child.bounds.isEmpty &&
+                    abs(lastRunBounds.top - child.bounds.top) <= 18 &&
+                    child.bounds.left >= lastRunBounds.right - 24 &&
                     prev.bounds.width < parent.bounds.width
 
                 val isInlineRolePair = prev.chromeRole in inlineChromeRoles ||
@@ -669,18 +833,37 @@ object AccessibilityTreeDistiller {
                 }
 
                 if (shouldMerge) {
-                    val combinedText = joinInlineText(prevText, childText)
+                    val combinedText = joinInlineText(
+                        left = prevText,
+                        right = childText,
+                        leftBounds = lastRunBounds,
+                        rightBounds = child.bounds,
+                        leftHadTrailingWhitespace = prev.hadTrailingWhitespace,
+                        rightHadLeadingWhitespace = child.hadLeadingWhitespace,
+                        hadWhitespaceBetween = child.precededByWhitespaceNode,
+                    )
                     val prevClickableChars = maxOf(if (prev.isClickable || prev.chromeRole == "link") prevText.length else 0, prev.linkCharCount)
                     val childClickableChars = maxOf(if (child.isClickable || child.chromeRole == "link") childText.length else 0, child.linkCharCount)
+                    // Never promote chromeRole="link" onto a merged non-link prose block.
+                    val mergedRole = when {
+                        prev.chromeRole == "link" && child.chromeRole == "link" -> "link"
+                        prev.chromeRole != null && prev.chromeRole != "link" -> prev.chromeRole
+                        child.chromeRole != null && child.chromeRole != "link" -> child.chromeRole
+                        else -> null
+                    }
                     runBuffer = prev.copy(
                         text = combinedText,
                         bounds = combineBounds(prev.bounds, child.bounds),
                         isClickable = prev.isClickable && child.isClickable,
-                        chromeRole = prev.chromeRole ?: child.chromeRole,
+                        chromeRole = mergedRole,
                         cssDisplay = prev.cssDisplay ?: child.cssDisplay,
                         isWebContent = prev.isWebContent || child.isWebContent,
                         linkCharCount = (prevClickableChars + childClickableChars).coerceAtMost(combinedText.length),
+                        hadLeadingWhitespace = prev.hadLeadingWhitespace,
+                        hadTrailingWhitespace = child.hadTrailingWhitespace,
+                        precededByWhitespaceNode = prev.precededByWhitespaceNode,
                     )
+                    lastRunBounds = child.bounds
                     continue
                 }
             }
@@ -691,8 +874,10 @@ object AccessibilityTreeDistiller {
             }
             if (isInlineTextLeaf) {
                 runBuffer = child
+                lastRunBounds = child.bounds
             } else {
                 merged += child
+                lastRunBounds = RectBounds(0, 0, 0, 0)
             }
         }
         if (runBuffer != null) {
@@ -790,21 +975,63 @@ object AccessibilityTreeDistiller {
         return true
     }
 
-    private fun joinInlineText(left: String, right: String): String {
+    private fun Char.isHtmlWhitespace(): Boolean = isWhitespace() || this == '\u00A0'
+
+    private fun isWhitespaceOnlyNode(node: DistillerNode): Boolean {
+        if (node.children.isNotEmpty()) return false
+        val raw = node.text ?: return false
+        if (raw.isEmpty()) return false
+        val stripped = raw.replace(invisibleCharsRegex, "")
+        return stripped.isNotEmpty() && stripped.all { it.isHtmlWhitespace() }
+    }
+
+    private fun areHorizontallyTouchingBounds(left: RectBounds, right: RectBounds): Boolean {
+        if (left.isEmpty || right.isEmpty) return false
+        val verticallyAligned = abs(left.top - right.top) <= 18 ||
+            minOf(left.bottom, right.bottom) > maxOf(left.top, right.top)
+        if (!verticallyAligned) return false
+        val gap = right.left - left.right
+        return gap in -4..2
+    }
+
+    private fun joinInlineText(
+        left: String,
+        right: String,
+        leftBounds: RectBounds? = null,
+        rightBounds: RectBounds? = null,
+        leftHadTrailingWhitespace: Boolean = false,
+        rightHadLeadingWhitespace: Boolean = false,
+        hadWhitespaceBetween: Boolean = false,
+    ): String {
         if (left.isEmpty()) return right
         if (right.isEmpty()) return left
         val rFirst = right.first()
+        val lLast = left.last()
         val noSpaceBefore = rFirst in charArrayOf('.', ',', ';', ':', '!', '?', ')', ']', '}', '”', '’', '%') ||
             ((rFirst == '\'' || rFirst == '’') && right.length >= 2 && right[1] in charArrayOf('s', 't', 'd', 'm', 'r', 'v', 'l', 'S', 'T', 'D', 'M'))
-        val noSpaceAfter = left.last() in charArrayOf('(', '[', '{', '“', '‘', '$', '£', '€')
-        return if (noSpaceBefore || noSpaceAfter) "$left$right" else "$left $right"
+        val noSpaceAfter = lLast in charArrayOf('(', '[', '{', '“', '‘', '$', '£', '€')
+        val intraWordTouching = !leftHadTrailingWhitespace &&
+            !rightHadLeadingWhitespace &&
+            !hadWhitespaceBetween &&
+            leftBounds != null &&
+            rightBounds != null &&
+            areHorizontallyTouchingBounds(leftBounds, rightBounds) &&
+            (lLast.isLetterOrDigit() || lLast == '-') &&
+            (rFirst.isLetterOrDigit() || rFirst == '-')
+        return if (noSpaceBefore || noSpaceAfter || intraWordTouching) "$left$right" else "$left $right"
     }
 
-    private fun effectiveNodeText(
+    private data class EffectiveText(
+        val text: String,
+        val hadLeadingWhitespace: Boolean,
+        val hadTrailingWhitespace: Boolean,
+    )
+
+    private fun effectiveNodeTextWithWhitespace(
         node: DistillerNode,
         isStandalone: Boolean = false,
         preserveCodeTokens: Boolean = false,
-    ): String? {
+    ): EffectiveText? {
         val rawPrimary = node.text
         if (!rawPrimary.isNullOrBlank()) {
             val cleaned = cleanProseString(
@@ -812,7 +1039,14 @@ object AccessibilityTreeDistiller {
                 preserveCodeTokens = preserveCodeTokens || node.chromeRole == "code" || node.chromeRole == "pre",
                 isStandaloneBlock = isStandalone,
             )
-            if (cleaned.isNotEmpty() && cleaned != node.targetUrl) return cleaned
+            if (cleaned.isNotEmpty() && cleaned != node.targetUrl) {
+                val strippedInvisible = rawPrimary.replace(invisibleCharsRegex, "")
+                return EffectiveText(
+                    text = cleaned,
+                    hadLeadingWhitespace = strippedInvisible.firstOrNull()?.isHtmlWhitespace() == true,
+                    hadTrailingWhitespace = strippedInvisible.lastOrNull()?.isHtmlWhitespace() == true,
+                )
+            }
         }
         val rawDesc = node.contentDescription
         if (!rawDesc.isNullOrBlank() && rawDesc != node.hintText && rawDesc != node.targetUrl) {
@@ -821,7 +1055,14 @@ object AccessibilityTreeDistiller {
                 preserveCodeTokens = preserveCodeTokens || node.chromeRole == "code" || node.chromeRole == "pre",
                 isStandaloneBlock = isStandalone,
             )
-            if (cleaned.length >= 3) return cleaned
+            if (cleaned.length >= 3) {
+                val strippedInvisible = rawDesc.replace(invisibleCharsRegex, "")
+                return EffectiveText(
+                    text = cleaned,
+                    hadLeadingWhitespace = strippedInvisible.firstOrNull()?.isHtmlWhitespace() == true,
+                    hadTrailingWhitespace = strippedInvisible.lastOrNull()?.isHtmlWhitespace() == true,
+                )
+            }
         }
         return null
     }
