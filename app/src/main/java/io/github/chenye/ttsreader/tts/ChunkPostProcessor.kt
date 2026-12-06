@@ -15,6 +15,8 @@ data class ProcessedChunkPcm(
     val trimmedLeadingFrames: Int,
     val trimmedTrailingFrames: Int,
     val appliedGain: Double,
+    val calibratedFromUnscaled1x: Boolean = false,
+    val markerTimebaseClassification: TimebaseClassification = TimebaseClassification.INDETERMINATE,
 )
 
 data class ProcessedChunkShorts(
@@ -23,6 +25,8 @@ data class ProcessedChunkShorts(
     val trimmedLeadingFrames: Int,
     val trimmedTrailingFrames: Int,
     val appliedGain: Double,
+    val calibratedFromUnscaled1x: Boolean = false,
+    val markerTimebaseClassification: TimebaseClassification = TimebaseClassification.INDETERMINATE,
 )
 
 class ChunkPostProcessor {
@@ -73,6 +77,9 @@ class ChunkPostProcessor {
         audioEncoding: Int,
         channelCount: Int,
         wordMarkers: List<WordMarker> = emptyList(),
+        speechRate: Float = 1.0f,
+        spokenTextLength: Int = 0,
+        fallbackTimebase: MarkerTimebase = MarkerTimebase.RATE_SCALED,
     ): ProcessedChunkPcm {
         if (pcmData.isEmpty() || audioEncoding != WavAudioUtils.ENCODING_PCM_16BIT) {
             return ProcessedChunkPcm(
@@ -81,6 +88,8 @@ class ChunkPostProcessor {
                 trimmedLeadingFrames = 0,
                 trimmedTrailingFrames = 0,
                 appliedGain = 1.0,
+                calibratedFromUnscaled1x = false,
+                markerTimebaseClassification = TimebaseClassification.INDETERMINATE,
             )
         }
         val shorts = bytesToShortsLe(pcmData)
@@ -89,6 +98,9 @@ class ChunkPostProcessor {
             sampleRateHz = sampleRateHz,
             channelCount = channelCount,
             wordMarkers = wordMarkers,
+            speechRate = speechRate,
+            spokenTextLength = spokenTextLength,
+            fallbackTimebase = fallbackTimebase,
         )
         return ProcessedChunkPcm(
             pcmData = shortsToBytesLe(result.samples),
@@ -96,6 +108,8 @@ class ChunkPostProcessor {
             trimmedLeadingFrames = result.trimmedLeadingFrames,
             trimmedTrailingFrames = result.trimmedTrailingFrames,
             appliedGain = result.appliedGain,
+            calibratedFromUnscaled1x = result.calibratedFromUnscaled1x,
+            markerTimebaseClassification = result.markerTimebaseClassification,
         )
     }
 
@@ -105,6 +119,9 @@ class ChunkPostProcessor {
         sampleRateHz: Int,
         channelCount: Int,
         wordMarkers: List<WordMarker> = emptyList(),
+        speechRate: Float = 1.0f,
+        spokenTextLength: Int = 0,
+        fallbackTimebase: MarkerTimebase = MarkerTimebase.RATE_SCALED,
     ): ProcessedChunkShorts {
         val sr = sampleRateHz.coerceAtLeast(8_000)
         val ch = channelCount.coerceAtLeast(1)
@@ -116,10 +133,12 @@ class ChunkPostProcessor {
                 trimmedLeadingFrames = 0,
                 trimmedTrailingFrames = 0,
                 appliedGain = 1.0,
+                calibratedFromUnscaled1x = false,
+                markerTimebaseClassification = TimebaseClassification.INDETERMINATE,
             )
         }
 
-        // 1. Edge dead-air trimming (-48 dBFS RMS over 10 ms frames)
+        // 1. Edge dead-air trimming (-54 dBFS RMS over 10 ms frames)
         val analysisWindowFrames = ((sr * EDGE_ANALYSIS_WINDOW_MS) / 1000).coerceAtLeast(1)
         var firstActiveFrame = -1
         var lastActiveFrameExclusive = -1
@@ -163,12 +182,17 @@ class ChunkPostProcessor {
             )
         }
 
-        val dequantizedMarkers = dequantizeQuantizedMarkers(
+        val calibration = AcousticSpanMarkerCalibrator.calibrateAndDequantize(
             markers = wordMarkers,
+            speechRate = speechRate,
             firstActiveFrame = firstActiveFrame,
+            lastActiveFrameExclusive = lastActiveFrameExclusive,
+            totalRawFrames = totalFrames,
+            spokenTextLength = spokenTextLength,
             sampleRateHz = sr,
+            fallbackTimebase = fallbackTimebase,
         )
-        val shiftedMarkers = dequantizedMarkers.map { marker ->
+        val shiftedMarkers = calibration.markers.map { marker ->
             marker.copy(frame = (marker.frame - trimmedLeading).coerceAtLeast(0))
         }
 
@@ -270,6 +294,8 @@ class ChunkPostProcessor {
             trimmedLeadingFrames = trimmedLeading,
             trimmedTrailingFrames = trimmedTrailing,
             appliedGain = appliedGain,
+            calibratedFromUnscaled1x = calibration.timebase == MarkerTimebase.UNSCALED_1X,
+            markerTimebaseClassification = calibration.classification,
         )
     }
 
@@ -610,7 +636,7 @@ class ChunkPostProcessor {
         private const val SHORT_FULL_SCALE = 32_768.0
         private const val EDGE_ANALYSIS_WINDOW_MS = 10
         private const val PRE_ROLL_MS = 18
-        private const val DECAY_TAIL_MS = 25
+        private const val DECAY_TAIL_MS = 60
         private const val HANN_FADE_MS = 7
         private const val DC_HPF_POLE = 0.995
         private const val TARGET_ACTIVE_RMS = 0.11
@@ -619,7 +645,7 @@ class ChunkPostProcessor {
         private const val GAIN_SMOOTH_NEW_WEIGHT = 0.3
         private const val MIN_GAIN = 0.1
 
-        val EDGE_SILENCE_RMS_THRESHOLD: Double = 10.0.pow(-48.0 / 20.0)
+        val EDGE_SILENCE_RMS_THRESHOLD: Double = 10.0.pow(-54.0 / 20.0)
         val ACTIVE_GATE_RMS_THRESHOLD: Double = 10.0.pow(-40.0 / 20.0)
         val MAX_UPWARD_GAIN: Double = 10.0.pow(9.0 / 20.0)
         val MAX_GAIN_STEP_UP_RATIO: Double = 10.0.pow(2.5 / 20.0)
@@ -638,17 +664,16 @@ class ChunkPostProcessor {
             return if (value < 0.0) -compressed else compressed
         }
 
-        fun dequantizeQuantizedMarkers(
+        fun isQuantized200msGrid(
             markers: List<WordMarker>,
-            firstActiveFrame: Int,
             sampleRateHz: Int,
-        ): List<WordMarker> {
-            if (markers.size < 2 || sampleRateHz <= 0) return markers
+        ): Boolean {
+            if (markers.size < 2 || sampleRateHz <= 0) return false
             val step = sampleRateHz / 5
-            if (step <= 4) return markers
+            if (step <= 4) return false
 
             val sorted = markers.sortedBy { it.frame }
-            if (sorted.first().frame < sampleRateHz / 6) return markers
+            if (sorted.first().frame < sampleRateHz / 6) return false
 
             var quantizedCount = 0
             for (marker in sorted) {
@@ -660,7 +685,17 @@ class ChunkPostProcessor {
                     }
                 }
             }
-            if (quantizedCount * 5 < sorted.size * 4) return markers
+            return quantizedCount * 5 >= sorted.size * 4
+        }
+
+        fun dequantizeQuantizedMarkers(
+            markers: List<WordMarker>,
+            firstActiveFrame: Int,
+            sampleRateHz: Int,
+        ): List<WordMarker> {
+            if (!isQuantized200msGrid(markers, sampleRateHz)) return markers
+            val step = sampleRateHz / 5
+            val sorted = markers.sortedBy { it.frame }
 
             val anchorStart = firstActiveFrame.coerceAtLeast(0)
             val result = ArrayList<WordMarker>(sorted.size)

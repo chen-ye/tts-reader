@@ -26,10 +26,10 @@ data class ReaderSettings(
         const val MIN_PITCH = 0.5f
         const val MAX_PITCH = 2.0f
         const val DEFAULT_BREATH_GROUP_CHUNKING_ENABLED = true
-        const val DEFAULT_TARGET_CHUNK_CHARS = 360
-        const val MIN_TARGET_CHUNK_CHARS = 150
-        const val MAX_TARGET_CHUNK_CHARS = 600
-        const val TARGET_CHUNK_CHARS_STEP = 30
+        const val DEFAULT_TARGET_CHUNK_CHARS = 150
+        const val MIN_TARGET_CHUNK_CHARS = 90
+        const val MAX_TARGET_CHUNK_CHARS = 150
+        const val TARGET_CHUNK_CHARS_STEP = 15
 
         fun snapTargetChunkChars(chars: Int): Int {
             val clamped = chars.coerceIn(MIN_TARGET_CHUNK_CHARS, MAX_TARGET_CHUNK_CHARS)

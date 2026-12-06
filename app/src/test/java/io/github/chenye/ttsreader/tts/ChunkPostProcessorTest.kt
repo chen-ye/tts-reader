@@ -38,9 +38,9 @@ class ChunkPostProcessorTest {
             wordMarkers = markers,
         )
 
-        // Expected pre-roll = 18 ms (432 frames), decay tail = 25 ms (600 frames)
+        // Expected pre-roll = 18 ms (432 frames), decay tail = 60 ms (1440 frames)
         val expectedPreRoll = (sr * 18) / 1000
-        val expectedDecayTail = (sr * 25) / 1000
+        val expectedDecayTail = (sr * 60) / 1000
         assertEquals(leadFrames - expectedPreRoll, result.trimmedLeadingFrames)
         assertEquals(trailFrames - expectedDecayTail, result.trimmedTrailingFrames)
         assertEquals(expectedPreRoll + activeFrames + expectedDecayTail, result.samples.size)
@@ -381,8 +381,8 @@ class ChunkPostProcessorTest {
 
         for (b in finishBytes) emitted += b
         val totalOutFrames = emitted.size / 2
-        val expectedDecayTail = (sr * 25) / 1000
-        // Total output should include pre-roll + active1 + midPause + active2 + ~25ms decay tail (trimmed ~655ms trailing silence!)
+        val expectedDecayTail = (sr * 60) / 1000
+        // Total output should include pre-roll + active1 + midPause + active2 + ~60ms decay tail (trimmed ~620ms trailing silence!)
         assertTrue(
             "Expected >= 600ms of trailing silence trimmed, trimmedTrailingFrames=${session.trimmedTrailingFrames}",
             session.trimmedTrailingFrames >= (sr * 600) / 1000,
@@ -436,5 +436,154 @@ class ChunkPostProcessorTest {
         for (i in singleOut.indices) {
             assertEquals("Mismatch at byte $i", singleOut[i], chunkedOut[i])
         }
+    }
+
+    @Test
+    fun softTrailingTrimPreservesQuietUnvoicedConsonantAtMinus52DbfsAnd60msDecayTail() {
+        val sr = 24_000
+        val vowelFrames = 4_800       // 200 ms voiced vowel at 0.15
+        val stopGapFrames = 480       // 20 ms brief stop closure (silence)
+        val consonantFrames = 1_200   // 50 ms trailing unvoiced consonant at -52 dBFS RMS
+        val deadAirFrames = 7_200     // 300 ms trailing dead air
+
+        val totalFrames = vowelFrames + stopGapFrames + consonantFrames + deadAirFrames
+        val samples = ShortArray(totalFrames)
+        for (i in 0 until vowelFrames) {
+            samples[i] = (0.15 * 32_767.0 * sin(2.0 * PI * 220.0 * i / sr)).roundToInt().toShort()
+        }
+        // -52 dBFS RMS => peak amplitude = sqrt(2) * 10^(-52/20) ~= 0.00355 (~116 out of 32767)
+        val consonantRms = 10.0.pow(-52.0 / 20.0)
+        val consonantPeak = sqrt(2.0) * consonantRms
+        val consonantStart = vowelFrames + stopGapFrames
+        for (i in 0 until consonantFrames) {
+            samples[consonantStart + i] =
+                (consonantPeak * 32_767.0 * sin(2.0 * PI * 3_200.0 * i / sr)).roundToInt().toShort()
+        }
+
+        val processor = ChunkPostProcessor()
+        val result = processor.processShorts(samples, sr, channelCount = 1)
+
+        val expectedDecayTail = (sr * 60) / 1000
+        val expectedTrimmedTrailing = deadAirFrames - expectedDecayTail
+        assertEquals(expectedTrimmedTrailing, result.trimmedTrailingFrames)
+        assertEquals(consonantStart + consonantFrames + expectedDecayTail, result.samples.size)
+
+        // Quiet consonant region (well before the 7ms Hann fade-out) must retain non-zero energy
+        val consonantSlice = result.samples.sliceArray(consonantStart until (consonantStart + consonantFrames))
+        val maxConsonantSample = consonantSlice.maxOf { abs(it.toInt()) }
+        assertTrue("Quiet -52 dBFS consonant must not be clipped, max=$maxConsonantSample", maxConsonantSample > 50)
+        // Endpoint still fades smoothly to 0 for click-free chunk joins
+        assertEquals(0.toShort(), result.samples.last())
+    }
+
+    @Test
+    fun processShortsCalibratesUnscaledMarkersAndAccountsForLeadingTrimWithoutDoubleScalingRateScaled() {
+        val sr = 24_000
+        // 40 ms leading silence (960 frames at 2.0x), 1000 ms active tone (24,000 frames at 2.0x)
+        val leadFrames = 960
+        val activeFrames = 24_000
+        val samples = ShortArray(leadFrames + activeFrames)
+        for (i in 0 until activeFrames) {
+            samples[leadFrames + i] = (0.15 * 32_767.0 * sin(2.0 * PI * 440.0 * i / sr)).roundToInt().toShort()
+        }
+        val expectedPreRoll = (sr * 18) / 1000 // 432
+        val expectedTrimmedLead = leadFrames - expectedPreRoll // 528
+
+        val textLen = 40
+        // 1) Unscaled 1.0x markers emitted at 2.0x speed (2x frames)
+        val unscaled1xMarkers = listOf(
+            WordMarker(frame = 1_920, charStart = 0, charEnd = 5),
+            WordMarker(frame = 12_000, charStart = 10, charEnd = 16),
+            WordMarker(frame = 36_000, charStart = 30, charEnd = 39),
+        )
+        val calibrated = ChunkPostProcessor().processShorts(
+            samples = samples,
+            sampleRateHz = sr,
+            channelCount = 1,
+            wordMarkers = unscaled1xMarkers,
+            speechRate = 2.0f,
+            spokenTextLength = textLen,
+        )
+        assertTrue(calibrated.calibratedFromUnscaled1x)
+        assertEquals(
+            listOf(
+                960 - expectedTrimmedLead,    // 432
+                6_000 - expectedTrimmedLead,  // 5472
+                18_000 - expectedTrimmedLead, // 17472
+            ),
+            calibrated.wordMarkers.map { it.frame },
+        )
+
+        // 2) Already rate-scaled markers at 2.0x speed MUST NOT be double-scaled!
+        val rateScaledMarkers = listOf(
+            WordMarker(frame = 960, charStart = 0, charEnd = 5),
+            WordMarker(frame = 6_000, charStart = 10, charEnd = 16),
+            WordMarker(frame = 18_000, charStart = 30, charEnd = 39),
+        )
+        val untouched = ChunkPostProcessor().processShorts(
+            samples = samples,
+            sampleRateHz = sr,
+            channelCount = 1,
+            wordMarkers = rateScaledMarkers,
+            speechRate = 2.0f,
+            spokenTextLength = textLen,
+        )
+        assertTrue(!untouched.calibratedFromUnscaled1x)
+        assertEquals(calibrated.wordMarkers, untouched.wordMarkers)
+    }
+
+    @Test
+    fun streamingSessionMatchesOfflineForMinus52DbfsTrailingConsonantAnd60msDecayTail() {
+        val sr = 24_000
+        val vowelFrames = 4_800       // 200 ms voiced vowel at 0.15
+        val stopGapFrames = 480       // 20 ms brief stop closure (silence)
+        val consonantFrames = 1_200   // 50 ms trailing unvoiced consonant at -52 dBFS RMS
+        val deadAirFrames = 7_200     // 300 ms trailing dead air
+
+        val totalFrames = vowelFrames + stopGapFrames + consonantFrames + deadAirFrames
+        val samples = ShortArray(totalFrames)
+        for (i in 0 until vowelFrames) {
+            samples[i] = (0.15 * 32_767.0 * sin(2.0 * PI * 220.0 * i / sr)).roundToInt().toShort()
+        }
+        val consonantRms = 10.0.pow(-52.0 / 20.0)
+        val consonantPeak = sqrt(2.0) * consonantRms
+        val consonantStart = vowelFrames + stopGapFrames
+        for (i in 0 until consonantFrames) {
+            samples[consonantStart + i] =
+                (consonantPeak * 32_767.0 * sin(2.0 * PI * 3_200.0 * i / sr)).roundToInt().toShort()
+        }
+
+        val offline = ChunkPostProcessor().processShorts(samples, sr, channelCount = 1)
+
+        val pcm = ChunkPostProcessor.shortsToBytesLe(samples)
+        val streaming = ChunkPostProcessor().createStreamingSession(sr, channelCount = 1)
+        val emitted = ArrayList<Byte>(pcm.size)
+        val sliceSizes = intArrayOf(960, 480, 1_920, 333, 627) // mix of 20ms, 10ms, 40ms, and unaligned byte slices
+        var offset = 0
+        var idx = 0
+        while (offset < pcm.size) {
+            val len = minOf(sliceSizes[idx % sliceSizes.size], pcm.size - offset)
+            val chunkOut = streaming.processIncomingPcm(pcm.copyOfRange(offset, offset + len))
+            for (b in chunkOut) emitted += b
+            offset += len
+            idx++
+        }
+        for (b in streaming.finish()) emitted += b
+
+        val streamedShorts = ChunkPostProcessor.bytesToShortsLe(emitted.toByteArray())
+        val expectedDecayTail = (sr * 60) / 1000
+        assertEquals(offline.trimmedLeadingFrames, streaming.trimmedLeadingFrames)
+        assertEquals(offline.trimmedTrailingFrames, streaming.trimmedTrailingFrames)
+        assertEquals(deadAirFrames - expectedDecayTail, streaming.trimmedTrailingFrames)
+        assertEquals(offline.samples.size, streamedShorts.size)
+        assertEquals(consonantStart + consonantFrames + expectedDecayTail, streamedShorts.size)
+
+        val consonantSlice = streamedShorts.sliceArray(consonantStart until (consonantStart + consonantFrames))
+        val maxConsonantSample = consonantSlice.maxOf { abs(it.toInt()) }
+        assertTrue(
+            "StreamingSession must preserve -52 dBFS consonant without clipping, max=$maxConsonantSample",
+            maxConsonantSample > 50,
+        )
+        assertEquals(0.toShort(), streamedShorts.last())
     }
 }

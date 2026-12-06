@@ -1,5 +1,8 @@
 package io.github.chenye.ttsreader.tts
 
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
 object AudioDeviceLatency {
     // Matches android.media.AudioDeviceInfo constants without requiring Android runtime in unit tests.
     const val TYPE_BLUETOOTH_SCO = 7
@@ -296,5 +299,319 @@ class RangeStartOrderDetector(
         val leftBoundary = charStart == 0 || !text[charStart - 1].isLetterOrDigit()
         val rightBoundary = charEnd == text.length || !text[charEnd].isLetterOrDigit()
         return leftBoundary && rightBoundary
+    }
+}
+
+enum class MarkerTimebase {
+    RATE_SCALED,
+    UNSCALED_1X,
+}
+
+enum class TimebaseClassification {
+    RATE_SCALED,
+    UNSCALED_1X,
+    INDETERMINATE,
+}
+
+data class MarkerCalibrationResult(
+    val timebase: MarkerTimebase,
+    val markers: List<WordMarker>,
+    val classification: TimebaseClassification = when (timebase) {
+        MarkerTimebase.RATE_SCALED -> TimebaseClassification.RATE_SCALED
+        MarkerTimebase.UNSCALED_1X -> TimebaseClassification.UNSCALED_1X
+    },
+)
+
+/**
+ * Tracks the session's inferred marker timebase across chunks so short, low-coverage headings or
+ * inconclusive clips fall back to the established session timebase without wiping it.
+ */
+class SessionMarkerTimebaseState {
+    @Volatile
+    var detectedUnscaled1x: Boolean = false
+        private set
+
+    fun fallbackTimebase(speechRate: Float): MarkerTimebase =
+        if (detectedUnscaled1x && abs(speechRate - 1.0f) > AcousticSpanMarkerCalibrator.RATE_EPSILON) {
+            MarkerTimebase.UNSCALED_1X
+        } else {
+            MarkerTimebase.RATE_SCALED
+        }
+
+    fun recordChunkClassification(
+        classification: TimebaseClassification,
+        speechRate: Float,
+        hasMarkers: Boolean,
+    ) {
+        if (!hasMarkers || abs(speechRate - 1.0f) <= AcousticSpanMarkerCalibrator.RATE_EPSILON) {
+            return
+        }
+        when (classification) {
+            TimebaseClassification.UNSCALED_1X -> detectedUnscaled1x = true
+            TimebaseClassification.RATE_SCALED -> detectedUnscaled1x = false
+            TimebaseClassification.INDETERMINATE -> Unit
+        }
+    }
+
+    fun reset() {
+        detectedUnscaled1x = false
+    }
+}
+
+/**
+ * Provider-generic acoustic-span guard for TTS engines whose `onRangeStart(start, end, frame)`
+ * callbacks diverge in timebase at `speechRate != 1.0`.
+ *
+ * Background:
+ * - Compliant / neural engines (e.g., GenAI System TTS) emit `frame` values already scaled to the
+ *   synthesized PCM duration (`[0, totalRawFrames]`).
+ * - Time-stretched engines (e.g., direct `com.google.android.tts`) emit pre-stretch 1.0x frame
+ *   positions against rate-stretched PCM (`actualFrame ≈ unscaled1xFrame / speechRate`), causing
+ *   progressive highlight lag at `rate > 1.0` and premature highlight completion at `rate < 1.0`.
+ *
+ * Boundary Math (for `|speechRate - 1.0| > RATE_EPSILON`):
+ * 1. Let `rate = speechRate`, `activeStart = firstActiveFrame`,
+ *    `activeSpan = (lastActiveFrameExclusive - firstActiveFrame).coerceAtLeast(1)`,
+ *    `maxFrame = max(marker.frame)`, and `margin = max(80ms, 200ms if 200ms-grid quantized else 0)`.
+ * 2. Overflow Guard (`rate > 1.02`): If `maxFrame > lastActiveFrameExclusive + margin` AND
+ *    `maxFrame / rate <= totalRawFrames + margin`, `RATE_SCALED` is physically impossible, so classify
+ *    confident `UNSCALED_1X`.
+ * 3. Feasibility Gate: If `maxFrame / rate > totalRawFrames + feasibilityMargin` (notably when
+ *    `rate < 1.0` and markers already span the full PCM), scaling by `1 / rate` would push markers
+ *    past the audio buffer, so classify confident `RATE_SCALED` (preventing double-scaling).
+ * 4. Span-Fit Hypothesis Test (handles `rate < 1.0` and in-bounds `rate > 1.0`): Requiring character
+ *    coverage `max(charStart) / textLen >= 0.55` (and `>= 0.65` for single-marker utterances;
+ *    otherwise `INDETERMINATE`), dequantize 200ms-grid markers under EACH hypothesis before
+ *    normalizing against `activeSpan`, and compare weighted L1 error `|obs - charStart/L|` under
+ *    `scale = 1.0` (`errScaled`) vs `scale = 1 / rate` (`errUnscaled`) with an adaptive separation
+ *    threshold `(0.30 * |1 - 1/rate|).coerceIn(0.022, 0.08)` and `0.60x` error factor. Inconclusive
+ *    chunks return `INDETERMINATE` and fall back to the session's established timebase.
+ */
+object AcousticSpanMarkerCalibrator {
+    const val RATE_EPSILON = 0.02
+    const val MIN_SPAN_COVERAGE = 0.55
+    const val SINGLE_MARKER_MIN_COVERAGE = 0.65
+    const val ERROR_IMPROVEMENT_FACTOR = 0.60
+    const val MIN_ERROR_SEPARATION_FLOOR = 0.022
+    const val MIN_ERROR_SEPARATION_CEIL = 0.08
+    const val SEPARATION_RATE_FACTOR = 0.30
+    const val BOUNDARY_MARGIN_MS = 80
+
+    fun adaptiveErrorSeparation(rate: Double): Double {
+        val rateDelta = abs(1.0 - 1.0 / rate.coerceAtLeast(0.1))
+        return (SEPARATION_RATE_FACTOR * rateDelta)
+            .coerceIn(MIN_ERROR_SEPARATION_FLOOR, MIN_ERROR_SEPARATION_CEIL)
+    }
+
+    fun classifyTimebase(
+        markers: List<WordMarker>,
+        speechRate: Float,
+        firstActiveFrame: Int,
+        lastActiveFrameExclusive: Int,
+        totalRawFrames: Int,
+        spokenTextLength: Int,
+        sampleRateHz: Int,
+    ): TimebaseClassification {
+        if (abs(speechRate - 1.0f) <= RATE_EPSILON ||
+            markers.isEmpty() ||
+            totalRawFrames <= 0 ||
+            lastActiveFrameExclusive <= firstActiveFrame
+        ) {
+            return TimebaseClassification.INDETERMINATE
+        }
+
+        val rate = speechRate.toDouble().coerceAtLeast(0.1)
+        val sr = sampleRateHz.coerceAtLeast(8_000)
+        val sorted = markers.sortedBy { it.frame }
+        val maxFrame = sorted.maxOf { it.frame }
+        val looksQuantized = ChunkPostProcessor.isQuantized200msGrid(sorted, sr)
+        val baseMarginFrames = (sr * BOUNDARY_MARGIN_MS) / 1_000
+        val quantizedMarginFrames = if (looksQuantized) sr / 5 else 0
+        val marginFrames = maxOf(baseMarginFrames, quantizedMarginFrames)
+        val feasibilityMarginFrames = if (looksQuantized && rate < 1.0) {
+            maxOf(marginFrames, (quantizedMarginFrames.toDouble() / rate).roundToInt())
+        } else {
+            marginFrames
+        }
+        val scaledMaxFrame = maxFrame.toDouble() / rate
+
+        if (rate > 1.0 + RATE_EPSILON &&
+            maxFrame > lastActiveFrameExclusive + marginFrames &&
+            scaledMaxFrame <= totalRawFrames.toDouble() + marginFrames.toDouble()
+        ) {
+            return TimebaseClassification.UNSCALED_1X
+        }
+
+        if (scaledMaxFrame > totalRawFrames.toDouble() + feasibilityMarginFrames.toDouble()) {
+            return TimebaseClassification.RATE_SCALED
+        }
+
+        val effectiveTextLen = if (spokenTextLength > 0) {
+            spokenTextLength
+        } else {
+            sorted.maxOf { it.charEnd }.coerceAtLeast(1)
+        }
+        val maxCharFrac = sorted.maxOf { it.charStart }.toDouble() / effectiveTextLen.toDouble()
+        if (maxCharFrac < MIN_SPAN_COVERAGE) {
+            return TimebaseClassification.INDETERMINATE
+        }
+        if (sorted.size < 2 && maxCharFrac < SINGLE_MARKER_MIN_COVERAGE) {
+            return TimebaseClassification.INDETERMINATE
+        }
+
+        val activeStart = firstActiveFrame.toDouble()
+        val activeSpan = (lastActiveFrameExclusive - firstActiveFrame).coerceAtLeast(1).toDouble()
+
+        val scaledCandidates: List<WordMarker>
+        val unscaled1xCandidates: List<WordMarker>
+        if (looksQuantized) {
+            scaledCandidates = ChunkPostProcessor.dequantizeQuantizedMarkers(
+                markers = sorted,
+                firstActiveFrame = firstActiveFrame,
+                sampleRateHz = sr,
+            )
+            val anchor1x = (firstActiveFrame.coerceAtLeast(0).toDouble() * rate).roundToInt()
+            unscaled1xCandidates = ChunkPostProcessor.dequantizeQuantizedMarkers(
+                markers = sorted,
+                firstActiveFrame = anchor1x,
+                sampleRateHz = sr,
+            )
+        } else {
+            scaledCandidates = sorted
+            unscaled1xCandidates = sorted
+        }
+
+        var errScaledSum = 0.0
+        var errUnscaledSum = 0.0
+        var weightSum = 0.0
+
+        for (i in sorted.indices) {
+            val mScaled = scaledCandidates[i]
+            val mUnscaled = unscaled1xCandidates[i]
+            val expectedFrac = (mScaled.charStart.toDouble() / effectiveTextLen.toDouble()).coerceIn(0.0, 1.0)
+            val weight = expectedFrac.coerceAtLeast(0.05)
+
+            val obsScaled = (mScaled.frame.toDouble() - activeStart) / activeSpan
+            val obsUnscaled = ((mUnscaled.frame.toDouble() / rate) - activeStart) / activeSpan
+
+            errScaledSum += weight * abs(obsScaled - expectedFrac)
+            errUnscaledSum += weight * abs(obsUnscaled - expectedFrac)
+            weightSum += weight
+        }
+
+        if (weightSum <= 0.0) return TimebaseClassification.INDETERMINATE
+        val errScaled = errScaledSum / weightSum
+        val errUnscaled = errUnscaledSum / weightSum
+        val minSeparation = adaptiveErrorSeparation(rate)
+
+        return when {
+            errUnscaled < errScaled * ERROR_IMPROVEMENT_FACTOR &&
+                (errScaled - errUnscaled) >= minSeparation -> TimebaseClassification.UNSCALED_1X
+            errScaled < errUnscaled * ERROR_IMPROVEMENT_FACTOR &&
+                (errUnscaled - errScaled) >= minSeparation -> TimebaseClassification.RATE_SCALED
+            else -> TimebaseClassification.INDETERMINATE
+        }
+    }
+
+    fun calibrateAndDequantize(
+        markers: List<WordMarker>,
+        speechRate: Float,
+        firstActiveFrame: Int,
+        lastActiveFrameExclusive: Int,
+        totalRawFrames: Int,
+        spokenTextLength: Int,
+        sampleRateHz: Int,
+        forcedTimebase: MarkerTimebase? = null,
+        fallbackTimebase: MarkerTimebase = MarkerTimebase.RATE_SCALED,
+    ): MarkerCalibrationResult {
+        if (markers.isEmpty()) {
+            val resolved = forcedTimebase ?: fallbackTimebase
+            val classification = when (forcedTimebase) {
+                MarkerTimebase.UNSCALED_1X -> TimebaseClassification.UNSCALED_1X
+                MarkerTimebase.RATE_SCALED -> TimebaseClassification.RATE_SCALED
+                null -> TimebaseClassification.INDETERMINATE
+            }
+            return MarkerCalibrationResult(
+                timebase = resolved,
+                markers = emptyList(),
+                classification = classification,
+            )
+        }
+        val classification = when (forcedTimebase) {
+            MarkerTimebase.UNSCALED_1X -> TimebaseClassification.UNSCALED_1X
+            MarkerTimebase.RATE_SCALED -> TimebaseClassification.RATE_SCALED
+            null -> classifyTimebase(
+                markers = markers,
+                speechRate = speechRate,
+                firstActiveFrame = firstActiveFrame,
+                lastActiveFrameExclusive = lastActiveFrameExclusive,
+                totalRawFrames = totalRawFrames,
+                spokenTextLength = spokenTextLength,
+                sampleRateHz = sampleRateHz,
+            )
+        }
+        val timebase = forcedTimebase ?: when (classification) {
+            TimebaseClassification.UNSCALED_1X -> MarkerTimebase.UNSCALED_1X
+            TimebaseClassification.RATE_SCALED -> MarkerTimebase.RATE_SCALED
+            TimebaseClassification.INDETERMINATE -> fallbackTimebase
+        }
+        val rate = speechRate.toDouble().coerceAtLeast(0.1)
+        return if (timebase == MarkerTimebase.UNSCALED_1X && abs(rate - 1.0) > RATE_EPSILON) {
+            val anchor1x = (firstActiveFrame.coerceAtLeast(0).toDouble() * rate).roundToInt()
+            val dequantized1x = ChunkPostProcessor.dequantizeQuantizedMarkers(
+                markers = markers,
+                firstActiveFrame = anchor1x,
+                sampleRateHz = sampleRateHz,
+            )
+            val scaled = dequantized1x.map { marker ->
+                marker.copy(frame = (marker.frame.toDouble() / rate).roundToInt().coerceAtLeast(0))
+            }
+            MarkerCalibrationResult(
+                timebase = MarkerTimebase.UNSCALED_1X,
+                markers = scaled,
+                classification = classification,
+            )
+        } else {
+            val dequantized = ChunkPostProcessor.dequantizeQuantizedMarkers(
+                markers = markers,
+                firstActiveFrame = firstActiveFrame,
+                sampleRateHz = sampleRateHz,
+            )
+            MarkerCalibrationResult(
+                timebase = MarkerTimebase.RATE_SCALED,
+                markers = dequantized,
+                classification = classification,
+            )
+        }
+    }
+
+    fun calibrateStreamingMarkers(
+        markers: List<WordMarker>,
+        speechRate: Float,
+        firstActiveFrame: Int,
+        trimmedLeadingFrames: Int,
+        sampleRateHz: Int,
+        knownUnscaled1x: Boolean,
+    ): List<WordMarker> {
+        if (markers.isEmpty()) return emptyList()
+        val timebase = if (knownUnscaled1x && abs(speechRate - 1.0f) > RATE_EPSILON) {
+            MarkerTimebase.UNSCALED_1X
+        } else {
+            MarkerTimebase.RATE_SCALED
+        }
+        val calibrated = calibrateAndDequantize(
+            markers = markers,
+            speechRate = speechRate,
+            firstActiveFrame = firstActiveFrame,
+            lastActiveFrameExclusive = firstActiveFrame + 1,
+            totalRawFrames = Int.MAX_VALUE,
+            spokenTextLength = 0,
+            sampleRateHz = sampleRateHz,
+            forcedTimebase = timebase,
+        )
+        val trimLead = trimmedLeadingFrames.coerceAtLeast(0)
+        return calibrated.markers.map { marker ->
+            marker.copy(frame = (marker.frame - trimLead).coerceAtLeast(0))
+        }
     }
 }

@@ -22,6 +22,10 @@ An Android Reading Mode & Lookahead System Text-to-Speech reader built with Mate
   - `TtsLookaheadEngine` + `LookaheadBufferModel`: `synthesizeToFile` PCM streaming directly into `AudioTrack` (`MODE_STREAM`), RIFF/WAVE tail recovery, `onRangeStart` `(frame, start, end)` vs `(start, end, frame)` normalization for word highlighting, and **15s low / 45s high watermark** buffering with retained played audio window.
   - `ReaderPlaybackService`: `foregroundServiceType="mediaPlayback"` service exposing framework `android.media.session.MediaSession` (`DURATION = 100L`, `position = 0..100`, `speed = 0.0f`), 500 ms debounced seek, `Prev`/`Next` sentence, `±15s` custom actions, and `AudioFocus` handling.
 
+## Engine & Platform Quirks
+
+See [`QUIRKS.md`](QUIRKS.md) for provider-generic mitigations covering unscaled `1.0x` `onRangeStart` calibration (`AcousticSpanMarkerCalibrator`), `150`-char breath-group ceilings (`SynthChunkPacker`), `-54 dBFS` / `7 ms` Hann boundary DSP (`ChunkPostProcessor`), non-blocking `pause()` (`PauseSynthesisGuard`), Bluetooth-aware `AudioTrack` HAL drain (`AudioTrackDrainHelper`), and Chromium `kAXModeComplete` extraction. For engine-side synthesis quirks, see [`genai-system-tts/QUIRKS.md`](https://github.com/chen-ye/genai-system-tts/blob/main/QUIRKS.md). See [`DESIGN.md`](DESIGN.md) for the UI design system and [`AGENTS.md`](AGENTS.md) for engineering invariants.
+
 ## Toolchain & SDK
 
 - **Gradle**: `9.9.3` (JDK 21)

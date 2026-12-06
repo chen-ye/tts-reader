@@ -353,4 +353,387 @@ class AcousticClockAndTimelineTest {
         assertEquals(12_000L, finalized.trackEndFrame)
         assertNull(timeline.entryAtFrame(12_000L))
     }
+
+    @Test
+    fun acousticSpanMarkerCalibratorFixesUnscaled1xMarkersWithoutDoubleScalingRateScaledEngines() {
+        val sr = 24_000
+        val textLen = 60
+
+        // 1. rate = 1.0f -> never rescales
+        val m1x = listOf(
+            WordMarker(frame = 480, charStart = 0, charEnd = 6),
+            WordMarker(frame = 20_000, charStart = 30, charEnd = 36),
+            WordMarker(frame = 42_000, charStart = 50, charEnd = 59),
+        )
+        val res1x = AcousticSpanMarkerCalibrator.calibrateAndDequantize(
+            markers = m1x,
+            speechRate = 1.0f,
+            firstActiveFrame = 480,
+            lastActiveFrameExclusive = 48_480,
+            totalRawFrames = 49_000,
+            spokenTextLength = textLen,
+            sampleRateHz = sr,
+        )
+        assertEquals(MarkerTimebase.RATE_SCALED, res1x.timebase)
+        assertEquals(m1x, res1x.markers)
+
+        // 2. rate = 2.0f with unscaled 1.0x overflow markers (maxFrame > activeEnd) -> scaled by 1/2.0
+        val unscaledFast = listOf(
+            WordMarker(frame = 960, charStart = 0, charEnd = 6),
+            WordMarker(frame = 24_000, charStart = 30, charEnd = 36),
+            WordMarker(frame = 40_000, charStart = 50, charEnd = 59),
+        )
+        val calFast = AcousticSpanMarkerCalibrator.calibrateAndDequantize(
+            markers = unscaledFast,
+            speechRate = 2.0f,
+            firstActiveFrame = 480,
+            lastActiveFrameExclusive = 24_480,
+            totalRawFrames = 25_000,
+            spokenTextLength = textLen,
+            sampleRateHz = sr,
+        )
+        assertEquals(MarkerTimebase.UNSCALED_1X, calFast.timebase)
+        assertEquals(listOf(480, 12_000, 20_000), calFast.markers.map { it.frame })
+
+        // 3. rate = 2.0f with ALREADY rate-scaled markers -> MUST remain RATE_SCALED (no double-scaling!)
+        val rateScaledFast = listOf(
+            WordMarker(frame = 480, charStart = 0, charEnd = 6),
+            WordMarker(frame = 12_000, charStart = 30, charEnd = 36),
+            WordMarker(frame = 20_000, charStart = 50, charEnd = 59),
+        )
+        val keepFast = AcousticSpanMarkerCalibrator.calibrateAndDequantize(
+            markers = rateScaledFast,
+            speechRate = 2.0f,
+            firstActiveFrame = 480,
+            lastActiveFrameExclusive = 24_480,
+            totalRawFrames = 25_000,
+            spokenTextLength = textLen,
+            sampleRateHz = sr,
+        )
+        assertEquals(MarkerTimebase.RATE_SCALED, keepFast.timebase)
+        assertEquals(rateScaledFast, keepFast.markers)
+
+        // 4. rate = 1.25f with in-bounds unscaled 1.0x markers (last word at charStart/L = 0.70 -> 0.875 * activeEnd <= activeEnd)
+        val unscaledModerate = listOf(
+            WordMarker(frame = 600, charStart = 0, charEnd = 5),
+            WordMarker(frame = 15_000, charStart = 18, charEnd = 24),
+            WordMarker(frame = 35_000, charStart = 42, charEnd = 59), // 42/60 = 0.70; 35000/40000 = 0.875 ~= 0.70 * 1.25
+        )
+        val calModerate = AcousticSpanMarkerCalibrator.calibrateAndDequantize(
+            markers = unscaledModerate,
+            speechRate = 1.25f,
+            firstActiveFrame = 480,
+            lastActiveFrameExclusive = 40_000,
+            totalRawFrames = 40_000,
+            spokenTextLength = textLen,
+            sampleRateHz = sr,
+        )
+        assertEquals(MarkerTimebase.UNSCALED_1X, calModerate.timebase)
+        assertEquals(listOf(480, 12_000, 28_000), calModerate.markers.map { it.frame })
+
+        // 5. rate = 0.5f with unscaled 1.0x markers (compressed into first half of PCM) -> scaled up by 2.0
+        val unscaledSlow = listOf(
+            WordMarker(frame = 480, charStart = 0, charEnd = 6),
+            WordMarker(frame = 24_000, charStart = 30, charEnd = 36),
+            WordMarker(frame = 40_000, charStart = 50, charEnd = 59),
+        )
+        val calSlow = AcousticSpanMarkerCalibrator.calibrateAndDequantize(
+            markers = unscaledSlow,
+            speechRate = 0.5f,
+            firstActiveFrame = 960,
+            lastActiveFrameExclusive = 96_000,
+            totalRawFrames = 96_000,
+            spokenTextLength = textLen,
+            sampleRateHz = sr,
+        )
+        assertEquals(MarkerTimebase.UNSCALED_1X, calSlow.timebase)
+        assertEquals(listOf(960, 48_000, 80_000), calSlow.markers.map { it.frame })
+
+        // 6. rate = 0.5f with ALREADY rate-scaled markers -> feasibility gate blocks double-scaling!
+        val rateScaledSlow = listOf(
+            WordMarker(frame = 960, charStart = 0, charEnd = 6),
+            WordMarker(frame = 48_000, charStart = 30, charEnd = 36),
+            WordMarker(frame = 80_000, charStart = 50, charEnd = 59),
+        )
+        val keepSlow = AcousticSpanMarkerCalibrator.calibrateAndDequantize(
+            markers = rateScaledSlow,
+            speechRate = 0.5f,
+            firstActiveFrame = 960,
+            lastActiveFrameExclusive = 96_000,
+            totalRawFrames = 96_000,
+            spokenTextLength = textLen,
+            sampleRateHz = sr,
+        )
+        assertEquals(MarkerTimebase.RATE_SCALED, keepSlow.timebase)
+        assertEquals(rateScaledSlow, keepSlow.markers)
+
+        // 7. Coverage guard: short sentence with long final word ("Hello internationalization.") at 0.5x
+        // must NOT misclassify a rate-scaled engine due to low charStart/L = 0.24
+        val longFinalWordMarkers = listOf(
+            WordMarker(frame = 0, charStart = 0, charEnd = 5),
+            WordMarker(frame = 7_200, charStart = 6, charEnd = 24),
+        )
+        val guarded = AcousticSpanMarkerCalibrator.calibrateAndDequantize(
+            markers = longFinalWordMarkers,
+            speechRate = 0.5f,
+            firstActiveFrame = 0,
+            lastActiveFrameExclusive = 48_000,
+            totalRawFrames = 48_000,
+            spokenTextLength = 25,
+            sampleRateHz = sr,
+        )
+        assertEquals(MarkerTimebase.RATE_SCALED, guarded.timebase)
+        assertEquals(longFinalWordMarkers, guarded.markers)
+
+        // 8. 200ms quantized Star markers at 2.0x unscaled: dequantize in 1.0x space before scaling by 1/2.0
+        val starMarkers = listOf(
+            WordMarker(frame = 4_800, charStart = 0, charEnd = 5),
+            WordMarker(frame = 4_800, charStart = 6, charEnd = 11),
+            WordMarker(frame = 9_600, charStart = 12, charEnd = 17),
+            WordMarker(frame = 14_400, charStart = 18, charEnd = 24),
+        )
+        val calStar = AcousticSpanMarkerCalibrator.calibrateAndDequantize(
+            markers = starMarkers,
+            speechRate = 2.0f,
+            firstActiveFrame = 480, // 20ms at 2.0x (1.0x anchor = 960)
+            lastActiveFrameExclusive = 8_880,
+            totalRawFrames = 9_000,
+            spokenTextLength = 24,
+            sampleRateHz = sr,
+        )
+        assertEquals(MarkerTimebase.UNSCALED_1X, calStar.timebase)
+        assertEquals(listOf(480, 1_440, 2_400, 4_800), calStar.markers.map { it.frame })
+
+        // 9. Streaming calibration helper applies session timebase and leading trim consistently
+        val streamed = AcousticSpanMarkerCalibrator.calibrateStreamingMarkers(
+            markers = starMarkers,
+            speechRate = 2.0f,
+            firstActiveFrame = 480,
+            trimmedLeadingFrames = 48,
+            sampleRateHz = sr,
+            knownUnscaled1x = true,
+        )
+        assertEquals(listOf(432, 1_392, 2_352, 4_752), streamed.map { it.frame })
+    }
+
+    @Test
+    fun compliantRateScaledWith200To400msLeadingSilenceIsNotMisclassified() {
+        val sr = 24_000
+        val textLen = 48
+        val rates = listOf(0.85f, 1.25f, 1.40f)
+        val leadSilenceFramesList = listOf(4_800, 7_200, 9_600) // 200 ms, 300 ms, 400 ms
+
+        for (rate in rates) {
+            for (lead in leadSilenceFramesList) {
+                val activeSpan = 14_400 // 600 ms active speech
+                val lastActive = lead + activeSpan
+                val totalFrames = lastActive + 1_200
+                val markers = listOf(
+                    WordMarker(frame = lead, charStart = 0, charEnd = 6),
+                    WordMarker(frame = lead + (activeSpan * 0.35).toInt(), charStart = 17, charEnd = 23),
+                    WordMarker(frame = lead + (activeSpan * 0.72).toInt(), charStart = 35, charEnd = 47),
+                )
+
+                val result = AcousticSpanMarkerCalibrator.calibrateAndDequantize(
+                    markers = markers,
+                    speechRate = rate,
+                    firstActiveFrame = lead,
+                    lastActiveFrameExclusive = lastActive,
+                    totalRawFrames = totalFrames,
+                    spokenTextLength = textLen,
+                    sampleRateHz = sr,
+                )
+                assertEquals(
+                    "Expected RATE_SCALED for rate=$rate lead=$lead",
+                    MarkerTimebase.RATE_SCALED,
+                    result.timebase,
+                )
+                assertEquals(
+                    "Expected confident RATE_SCALED classification for rate=$rate lead=$lead",
+                    TimebaseClassification.RATE_SCALED,
+                    result.classification,
+                )
+                assertEquals(markers, result.markers)
+            }
+        }
+    }
+
+    @Test
+    fun compliantRateScaledShort200msQuantizedClipsAt13xTo15xNeverMisclassifyAsUnscaled() {
+        val sr = 24_000
+        val firstActive = 480 // 20 ms
+        val rates = listOf(1.3f, 1.4f, 1.5f)
+
+        // 2-word short quantized clip: "Hello world" (len=11), both quantized into 200 ms bucket (4800)
+        val twoWordQuantized = listOf(
+            WordMarker(frame = 4_800, charStart = 0, charEnd = 5),
+            WordMarker(frame = 4_800, charStart = 6, charEnd = 11),
+        )
+        // 3-word short quantized clip: "Short test clip." (len=16), quantized to [4800, 4800, 9600]
+        val threeWordQuantized = listOf(
+            WordMarker(frame = 4_800, charStart = 0, charEnd = 5),
+            WordMarker(frame = 4_800, charStart = 6, charEnd = 10),
+            WordMarker(frame = 9_600, charStart = 11, charEnd = 16),
+        )
+
+        for (rate in rates) {
+            val res2 = AcousticSpanMarkerCalibrator.calibrateAndDequantize(
+                markers = twoWordQuantized,
+                speechRate = rate,
+                firstActiveFrame = firstActive,
+                lastActiveFrameExclusive = 5_280,
+                totalRawFrames = 5_600,
+                spokenTextLength = 11,
+                sampleRateHz = sr,
+            )
+            assertEquals("2-word quantized clip at ${rate}x must stay RATE_SCALED", MarkerTimebase.RATE_SCALED, res2.timebase)
+            assertTrue("2-word quantized clip must not classify as UNSCALED_1X", res2.classification != TimebaseClassification.UNSCALED_1X)
+            assertEquals(listOf(480, 2_640), res2.markers.map { it.frame })
+
+            val res3 = AcousticSpanMarkerCalibrator.calibrateAndDequantize(
+                markers = threeWordQuantized,
+                speechRate = rate,
+                firstActiveFrame = firstActive,
+                lastActiveFrameExclusive = 7_680,
+                totalRawFrames = 8_400,
+                spokenTextLength = 16,
+                sampleRateHz = sr,
+            )
+            assertEquals("3-word quantized clip at ${rate}x must stay RATE_SCALED", MarkerTimebase.RATE_SCALED, res3.timebase)
+            assertEquals(TimebaseClassification.RATE_SCALED, res3.classification)
+            assertEquals(listOf(480, 2_880, 4_800), res3.markers.map { it.frame })
+        }
+    }
+
+    @Test
+    fun calibratesMildRatesAcross085xTo15xWithoutFalsePositivesOnRateScaledProsodyVariance() {
+        val sr = 24_000
+        val textLen = 60
+        val firstActive = 960
+        val activeSpan = 24_000
+        val lastActive = firstActive + activeSpan
+        val totalFrames = lastActive + 1_200
+        val charStarts = listOf(0, 12, 24, 36, 48)
+        val rates = listOf(0.85f, 0.90f, 0.95f, 1.05f, 1.10f, 1.15f, 1.25f, 1.50f)
+
+        for (rate in rates) {
+            // 1. UNSCALED_1X markers at rate: pre-stretch 1.0x frames = rate * actualFrame
+            val unscaledMarkers = charStarts.map { cs ->
+                val frac = cs.toDouble() / textLen.toDouble()
+                val actualFrame = firstActive + (frac * activeSpan)
+                WordMarker(
+                    frame = kotlin.math.round(actualFrame * rate).toInt(),
+                    charStart = cs,
+                    charEnd = cs + 5,
+                )
+            }
+            val unscaledRes = AcousticSpanMarkerCalibrator.calibrateAndDequantize(
+                markers = unscaledMarkers,
+                speechRate = rate,
+                firstActiveFrame = firstActive,
+                lastActiveFrameExclusive = lastActive,
+                totalRawFrames = totalFrames,
+                spokenTextLength = textLen,
+                sampleRateHz = sr,
+            )
+            assertEquals("Expected UNSCALED_1X at rate=$rate", MarkerTimebase.UNSCALED_1X, unscaledRes.timebase)
+            assertEquals("Expected confident UNSCALED_1X at rate=$rate", TimebaseClassification.UNSCALED_1X, unscaledRes.classification)
+
+            // 2. Compliant RATE_SCALED with realistic alternating prosody variance (+/-3.5% of span)
+            val jitterFracs = listOf(0.0, -0.025, +0.030, -0.030, +0.020)
+            val rateScaledWithProsody = charStarts.mapIndexed { idx, cs ->
+                val frac = (cs.toDouble() / textLen.toDouble() + jitterFracs[idx]).coerceIn(0.0, 0.95)
+                WordMarker(
+                    frame = firstActive + (frac * activeSpan).toInt(),
+                    charStart = cs,
+                    charEnd = cs + 5,
+                )
+            }
+            val scaledRes = AcousticSpanMarkerCalibrator.calibrateAndDequantize(
+                markers = rateScaledWithProsody,
+                speechRate = rate,
+                firstActiveFrame = firstActive,
+                lastActiveFrameExclusive = lastActive,
+                totalRawFrames = totalFrames,
+                spokenTextLength = textLen,
+                sampleRateHz = sr,
+            )
+            assertEquals("RATE_SCALED with prosody variance must not rescale at rate=$rate", MarkerTimebase.RATE_SCALED, scaledRes.timebase)
+            assertTrue(
+                "RATE_SCALED with prosody variance must never classify as UNSCALED_1X at rate=$rate",
+                scaledRes.classification != TimebaseClassification.UNSCALED_1X,
+            )
+        }
+    }
+
+    @Test
+    fun multiChunkUnscaled1xPreservesTimebaseAcrossShortOneWordHeading() {
+        val sr = 24_000
+        val rate = 1.4f
+        val session = SessionMarkerTimebaseState()
+        val processor = ChunkPostProcessor()
+
+        fun buildToneSamples(leadFrames: Int, activeFrames: Int): ShortArray {
+            val samples = ShortArray(leadFrames + activeFrames)
+            for (i in 0 until activeFrames) {
+                samples[leadFrames + i] =
+                    (0.15 * 32_767.0 * kotlin.math.sin(2.0 * kotlin.math.PI * 440.0 * i / sr)).toInt().toShort()
+            }
+            return samples
+        }
+
+        // Chunk 1: full UNSCALED_1X sentence at 1.4x establishes session UNSCALED_1X
+        val c1Lead = 480
+        val c1Samples = buildToneSamples(c1Lead, 24_000)
+        val c1Markers = listOf(
+            WordMarker(frame = 672, charStart = 0, charEnd = 5),
+            WordMarker(frame = 17_472, charStart = 20, charEnd = 26),
+            WordMarker(frame = 27_552, charStart = 32, charEnd = 39),
+        )
+        val p1 = processor.processShorts(
+            samples = c1Samples,
+            sampleRateHz = sr,
+            channelCount = 1,
+            wordMarkers = c1Markers,
+            speechRate = rate,
+            spokenTextLength = 40,
+            fallbackTimebase = session.fallbackTimebase(rate),
+        )
+        assertEquals(TimebaseClassification.UNSCALED_1X, p1.markerTimebaseClassification)
+        assertTrue(p1.calibratedFromUnscaled1x)
+        session.recordChunkClassification(p1.markerTimebaseClassification, rate, c1Markers.isNotEmpty())
+        assertTrue(session.detectedUnscaled1x)
+
+        // Chunk 2: short 1-word heading ("Chapter.") -> INDETERMINATE coverage, MUST NOT wipe UNSCALED_1X!
+        val c2Lead = 480
+        val c2PreRoll = (sr * 18) / 1000 // 432
+        val c2TrimLead = c2Lead - c2PreRoll // 48
+        val c2Samples = buildToneSamples(c2Lead, 7_200)
+        val headingMarkers = listOf(
+            WordMarker(frame = 1_400, charStart = 0, charEnd = 8), // 1.0x frame -> 1000 at 1.4x
+        )
+        val p2 = processor.processShorts(
+            samples = c2Samples,
+            sampleRateHz = sr,
+            channelCount = 1,
+            wordMarkers = headingMarkers,
+            speechRate = rate,
+            spokenTextLength = 8,
+            fallbackTimebase = session.fallbackTimebase(rate),
+        )
+        assertEquals(TimebaseClassification.INDETERMINATE, p2.markerTimebaseClassification)
+        assertTrue("Short heading must fall back to UNSCALED_1X calibration", p2.calibratedFromUnscaled1x)
+        assertEquals(listOf(1_000 - c2TrimLead), p2.wordMarkers.map { it.frame })
+
+        session.recordChunkClassification(p2.markerTimebaseClassification, rate, headingMarkers.isNotEmpty())
+        assertTrue("Short 1-word heading must preserve detectedUnscaled1x", session.detectedUnscaled1x)
+
+        // Streaming cold-start fallback for subsequent document with unchanged settings still uses UNSCALED_1X
+        assertEquals(MarkerTimebase.UNSCALED_1X, session.fallbackTimebase(rate))
+
+        // Reset only when marker settings change / engine released
+        session.reset()
+        assertFalse(session.detectedUnscaled1x)
+        assertEquals(MarkerTimebase.RATE_SCALED, session.fallbackTimebase(rate))
+    }
 }

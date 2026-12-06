@@ -68,47 +68,82 @@ class SynthChunkPackerTest {
     }
 
     @Test
-    fun respectsTargetChunkCharsShortSentenceAllowanceAndHardMax600() {
-        // Each sentence is ~110 chars (>= 90), plus one short 50-char sentence (< 90)
-        val s110a = "A".repeat(109) + "."
-        val s110b = "B".repeat(109) + "."
-        val s50 = "C".repeat(49) + "."
-        val s110c = "D".repeat(109) + "."
-        val segments = listOf(
+    fun capsMergedBreathGroupsAt150CharsAndKeepsSingleLongSentencesIntact() {
+        assertEquals(150, SynthChunkPacker.DEFAULT_TARGET_CHUNK_CHARS)
+        assertEquals(150, SynthChunkPacker.HARD_MAX_CHUNK_CHARS)
+
+        // Short sentences (45 chars each) merge up to <= 150 chars:
+        // 45 + 1 + 45 = 91 <= 150; 91 + 1 + 45 = 137 <= 150; 137 + 1 + 45 = 183 > 150 -> splits!
+        val s45a = "A".repeat(44) + "."
+        val s45b = "B".repeat(44) + "."
+        val s45c = "C".repeat(44) + "."
+        val s45d = "D".repeat(44) + "."
+        val shortSegments = listOf(
             SentenceSegment(0, 0, "Cold start.", false, 0, 11),
-            SentenceSegment(1, 0, s110a, false, 12, 122),
-            SentenceSegment(2, 0, s110b, false, 123, 233),
-            SentenceSegment(3, 0, s50, false, 234, 284),
-            SentenceSegment(4, 0, s110c, false, 285, 395),
+            SentenceSegment(1, 0, s45a, false, 12, 57),
+            SentenceSegment(2, 0, s45b, false, 58, 103),
+            SentenceSegment(3, 0, s45c, false, 104, 149),
+            SentenceSegment(4, 0, s45d, false, 150, 195),
         )
 
-        // target = 240: s110a + " " + s110b = 221 <= 240; + " " + s50 = 272 <= 240+60 (short <90 sentence merges!);
-        // + " " + s110c = 383 > 300 -> splits before s110c!
-        val chunks = SynthChunkPacker.pack(
-            segments = segments,
+        val defaultChunks = SynthChunkPacker.pack(
+            segments = shortSegments,
             startIndex = 0,
             breathGroupEnabled = true,
-            targetChunkChars = 240,
         )
-        assertEquals(3, chunks.size)
-        assertEquals(0..0, chunks[0].segmentRange)
-        assertEquals(1..3, chunks[1].segmentRange)
-        assertEquals(4..4, chunks[2].segmentRange)
+        assertEquals(3, defaultChunks.size)
+        assertEquals(0..0, defaultChunks[0].segmentRange)
+        assertEquals(1..3, defaultChunks[1].segmentRange)
+        assertTrue(defaultChunks[1].spokenText.length <= 150)
+        assertEquals(4..4, defaultChunks[2].segmentRange)
 
-        // Verify hard cap <= 600 even when targetChunkChars = 600 and short sentences follow
-        val longSegments = (0..10).map { i ->
-            val len = if (i == 0) 10 else 140
-            SentenceSegment(i, 0, "X".repeat(len - 1) + ".", false, i * 150, i * 150 + len)
-        }
-        val cappedChunks = SynthChunkPacker.pack(
-            segments = longSegments,
+        // Even if a legacy caller passes targetChunkChars = 360 or 600, hard cap enforces <= 150
+        val legacyTargetChunks = SynthChunkPacker.pack(
+            segments = shortSegments,
             startIndex = 0,
             breathGroupEnabled = true,
             targetChunkChars = 600,
         )
-        for (chunk in cappedChunks) {
-            assertTrue("Chunk ${chunk.chunkIndex} exceeded 600 chars: ${chunk.spokenText.length}", chunk.spokenText.length <= 600)
+        assertEquals(3, legacyTargetChunks.size)
+        for (chunk in legacyTargetChunks) {
+            assertTrue("Chunk ${chunk.chunkIndex} exceeded 150 chars: ${chunk.spokenText.length}", chunk.spokenText.length <= 150)
         }
+
+        // Smaller target (e.g. 105) + short (<60) sentence overflow allowance (+30 -> 135):
+        // s45a + " " + s45b = 91 <= 105; + " " + s45c = 137 > 135 -> splits!
+        val smallerTargetChunks = SynthChunkPacker.pack(
+            segments = shortSegments,
+            startIndex = 0,
+            breathGroupEnabled = true,
+            targetChunkChars = 105,
+        )
+        assertEquals(3, smallerTargetChunks.size)
+        assertEquals(0..0, smallerTargetChunks[0].segmentRange)
+        assertEquals(1..2, smallerTargetChunks[1].segmentRange)
+        assertEquals(3..4, smallerTargetChunks[2].segmentRange)
+
+        // Single sentence > 150 chars MUST stay completely intact (never split mid-sentence),
+        // and never merge with adjacent sentences.
+        val longSentence240 = "This is a deliberately long single sentence that exceeds one hundred and fifty characters so that the packer must keep it whole without splitting mid-sentence while preventing it from merging with neighbors."
+        assertTrue(longSentence240.length > 150)
+        val mixedSegments = listOf(
+            SentenceSegment(0, 0, "Cold start.", false, 0, 11),
+            SentenceSegment(1, 0, s45a, false, 12, 57),
+            SentenceSegment(2, 0, longSentence240, false, 58, 58 + longSentence240.length),
+            SentenceSegment(3, 0, s45b, false, 59 + longSentence240.length, 59 + longSentence240.length + s45b.length),
+        )
+        val mixedChunks = SynthChunkPacker.pack(
+            segments = mixedSegments,
+            startIndex = 0,
+            breathGroupEnabled = true,
+            targetChunkChars = 150,
+        )
+        assertEquals(4, mixedChunks.size)
+        assertEquals(0..0, mixedChunks[0].segmentRange)
+        assertEquals(1..1, mixedChunks[1].segmentRange)
+        assertEquals(2..2, mixedChunks[2].segmentRange)
+        assertEquals(longSentence240, mixedChunks[2].spokenText)
+        assertEquals(3..3, mixedChunks[3].segmentRange)
     }
 
     @Test

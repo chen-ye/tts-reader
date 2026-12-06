@@ -94,17 +94,24 @@ fun VoicePickerSheet(
     }
 
     val chunkSliderSteps = remember {
-        ((ReaderSettings.MAX_TARGET_CHUNK_CHARS - ReaderSettings.MIN_TARGET_CHUNK_CHARS) /
-            ReaderSettings.TARGET_CHUNK_CHARS_STEP) - 1
+        (((ReaderSettings.MAX_TARGET_CHUNK_CHARS - ReaderSettings.MIN_TARGET_CHUNK_CHARS) /
+            ReaderSettings.TARGET_CHUNK_CHARS_STEP) - 1).coerceAtLeast(0)
     }
+    val initialChunkChars = settings.targetChunkChars.coerceIn(
+        ReaderSettings.MIN_TARGET_CHUNK_CHARS,
+        ReaderSettings.MAX_TARGET_CHUNK_CHARS,
+    )
     val targetChunkSliderState = rememberSliderState(
-        value = settings.targetChunkChars.toFloat(),
+        value = initialChunkChars.toFloat(),
         steps = chunkSliderSteps,
         trackRange = ReaderSettings.MIN_TARGET_CHUNK_CHARS.toFloat()..ReaderSettings.MAX_TARGET_CHUNK_CHARS.toFloat(),
     )
     LaunchedEffect(settings.targetChunkChars) {
         if (!targetChunkSliderState.isDragging) {
-            targetChunkSliderState.value = settings.targetChunkChars.toFloat()
+            targetChunkSliderState.value = settings.targetChunkChars.coerceIn(
+                ReaderSettings.MIN_TARGET_CHUNK_CHARS,
+                ReaderSettings.MAX_TARGET_CHUNK_CHARS,
+            ).toFloat()
         }
     }
 
@@ -208,7 +215,7 @@ fun VoicePickerSheet(
                                     color = MaterialTheme.colorScheme.onSurface,
                                 )
                                 Text(
-                                    text = "Pack nearby sentences within a paragraph for smoother prosody; keeps first chunk short for fast start",
+                                    text = "Merge short sentences within a paragraph up to ${ReaderSettings.MAX_TARGET_CHUNK_CHARS} chars (~9 s); keeps first chunk and long sentences intact",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )

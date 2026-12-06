@@ -134,11 +134,11 @@ data class SynthChunk(
 
 object SynthChunkPacker {
 
-    const val DEFAULT_TARGET_CHUNK_CHARS = 360
-    const val MIN_TARGET_CHUNK_CHARS = 150
-    const val HARD_MAX_CHUNK_CHARS = 600
-    const val SHORT_SENTENCE_THRESHOLD_CHARS = 90
-    const val SHORT_SENTENCE_OVERFLOW_ALLOWANCE = 60
+    const val DEFAULT_TARGET_CHUNK_CHARS = 150
+    const val MIN_TARGET_CHUNK_CHARS = 90
+    const val HARD_MAX_CHUNK_CHARS = 150
+    const val SHORT_SENTENCE_THRESHOLD_CHARS = 60
+    const val SHORT_SENTENCE_OVERFLOW_ALLOWANCE = 30
 
     fun pack(
         segments: List<SentenceSegment>,

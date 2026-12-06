@@ -2,6 +2,7 @@ package io.github.chenye.ttsreader.tts
 
 import io.github.chenye.ttsreader.model.SentenceSegment
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
@@ -13,6 +14,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class LookaheadAndWavTest {
 
@@ -635,11 +638,23 @@ class LookaheadAndWavTest {
 
     @Test
     fun audioTrackDrainHelperBoundsStallAndDeadlineAndNeverDestroysNewerGeneration() = runBlocking {
-        assertEquals(160L, AudioTrackDrainHelper.computeTailWaitMs(160L, 500L, 35L))
-        assertEquals(270L, AudioTrackDrainHelper.computeTailWaitMs(160L, 500L, 230L))
-        assertEquals(500L, AudioTrackDrainHelper.computeTailWaitMs(160L, 500L, 700L))
+        assertEquals(1_000L, AudioTrackDrainHelper.HEAD_STALL_TIMEOUT_MS)
+        assertEquals(350L, AudioTrackDrainHelper.computeTailWaitMs(350L, 1_500L, 35L))
+        assertEquals(350L, AudioTrackDrainHelper.computeTailWaitMs(350L, 1_500L, 230L))
+        assertEquals(920L, AudioTrackDrainHelper.computeTailWaitMs(350L, 1_500L, 800L))
+        assertEquals(1_500L, AudioTrackDrainHelper.computeTailWaitMs(350L, 1_500L, 1_800L))
 
-        // 1. Stall detector breaks when head does not advance for 250 ms and releases track for matching gen
+        // Uncalibrated short-clip floor: local 400 ms, Bluetooth 650 ms
+        assertEquals(
+            400L,
+            AudioTrackDrainHelper.computeTailWaitMs(350L, 1_500L, 35L, isLatencyCalibrated = false, isBluetooth = false),
+        )
+        assertEquals(
+            650L,
+            AudioTrackDrainHelper.computeTailWaitMs(350L, 1_500L, 180L, isLatencyCalibrated = false, isBluetooth = true),
+        )
+
+        // 1. Stall detector waits 1000 ms (not 250 ms) before breaking on frozen head
         var clockMs = 1_000L
         var stopped = false
         var beforeReleaseCalled = false
@@ -648,37 +663,50 @@ class LookaheadAndWavTest {
             gen = 1L,
             expectedEndFrames = 24_000L,
             sampleRateHz = 24_000,
-            defaultHalDrainMs = 160L,
-            maxHalDrainMs = 500L,
+            defaultHalDrainMs = 350L,
+            maxHalDrainMs = 1_500L,
             currentGen = { 1L },
             nowMs = { clockMs },
             stopTrack = { stopped = true },
             readHead = { 12_000L }, // stuck halfway
-            readDeviceLatencyMs = { 35L },
+            readDeviceLatencyInfo = {
+                AudioTrackDrainHelper.DeviceLatencyInfo(
+                    latencyMs = 35L,
+                    isCalibrated = true,
+                    isBluetooth = false,
+                )
+            },
             sleepMs = { dt -> clockMs += dt },
             onBeforeRelease = { beforeReleaseCalled = true },
             releaseTrackIfSameGen = { released = true },
         )
         assertTrue(stopped)
         assertEquals(AudioTrackDrainHelper.DrainOutcome.HEAD_STALLED, stallOutcome)
+        assertTrue(clockMs >= 1_000L + 1_000L + 350L)
         assertTrue(beforeReleaseCalled)
         assertTrue(released)
 
-        // 2. Wall-clock deadline breaks even if head crawls without triggering 250 ms stall
+        // 2. Wall-clock deadline breaks even if head crawls without triggering 1000 ms stall
         var crawlClockMs = 0L
         var crawlHead = 0L
         var crawlReleased = false
         val deadlineOutcome = AudioTrackDrainHelper.drain(
             gen = 2L,
-            expectedEndFrames = 24_000L, // 1000 ms expected + 500 ms maxHalDrain = 1500 ms deadline
+            expectedEndFrames = 24_000L, // 1000 ms expected + 1500 ms maxHalDrain = 2500 ms deadline
             sampleRateHz = 24_000,
-            defaultHalDrainMs = 160L,
-            maxHalDrainMs = 500L,
+            defaultHalDrainMs = 350L,
+            maxHalDrainMs = 1_500L,
             currentGen = { 2L },
             nowMs = { crawlClockMs },
             stopTrack = {},
             readHead = { crawlHead },
-            readDeviceLatencyMs = { 35L },
+            readDeviceLatencyInfo = {
+                AudioTrackDrainHelper.DeviceLatencyInfo(
+                    latencyMs = 35L,
+                    isCalibrated = true,
+                    isBluetooth = false,
+                )
+            },
             sleepMs = { dt ->
                 crawlClockMs += dt
                 crawlHead += 1L // keeps advancing 1 frame per poll so stall detector never fires
@@ -698,13 +726,19 @@ class LookaheadAndWavTest {
             gen = 5L,
             expectedEndFrames = 1_000L,
             sampleRateHz = 24_000,
-            defaultHalDrainMs = 160L,
-            maxHalDrainMs = 500L,
+            defaultHalDrainMs = 350L,
+            maxHalDrainMs = 1_500L,
             currentGen = { activeGen },
             nowMs = { tailClockMs },
             stopTrack = {},
             readHead = { 1_000L },
-            readDeviceLatencyMs = { 230L }, // 270 ms tail wait
+            readDeviceLatencyInfo = {
+                AudioTrackDrainHelper.DeviceLatencyInfo(
+                    latencyMs = 230L,
+                    isCalibrated = true,
+                    isBluetooth = true,
+                )
+            },
             sleepMs = { dt ->
                 tailClockMs += dt
                 if (tailClockMs >= 50L) activeGen = 6L // user resumed / jumped!
@@ -715,6 +749,201 @@ class LookaheadAndWavTest {
         assertEquals(AudioTrackDrainHelper.DrainOutcome.ABORTED_STALE_GEN, abortedOutcome)
         assertFalse(staleBeforeRelease)
         assertFalse(staleReleased)
+    }
+
+    @Test
+    fun audioTrackDrainHelperProtectsShortUncalibratedClipsAndBluetoothTail() = runBlocking {
+        // Short clip (<1s) with 400 ms initial head stall (e.g. cold AudioFlinger/BT spin-up)
+        // must NOT bail at 250 ms; once head advances at 400 ms, drain completes and waits 650 ms BT tail!
+        var clockMs = 0L
+        var released = false
+        val outcome = AudioTrackDrainHelper.drain(
+            gen = 1L,
+            expectedEndFrames = 12_000L, // 500 ms clip
+            sampleRateHz = 24_000,
+            defaultHalDrainMs = 350L,
+            maxHalDrainMs = 1_500L,
+            currentGen = { 1L },
+            nowMs = { clockMs },
+            stopTrack = {},
+            readHead = {
+                if (clockMs < 400L) 0L else 12_000L
+            },
+            readDeviceLatencyInfo = {
+                AudioTrackDrainHelper.DeviceLatencyInfo(
+                    latencyMs = 180L,
+                    isCalibrated = false,
+                    isBluetooth = true,
+                )
+            },
+            sleepMs = { dt -> clockMs += dt },
+            onBeforeRelease = {},
+            releaseTrackIfSameGen = { released = true },
+        )
+        assertEquals(AudioTrackDrainHelper.DrainOutcome.COMPLETED, outcome)
+        assertTrue(released)
+        assertEquals(400L + 650L, clockMs)
+    }
+
+    @Test
+    fun drainPreservesBluetooth650msTailWhenRoutedDeviceBecomesNullAfterStopTrack() = runBlocking {
+        // Simulates Android AudioTrack.getRoutedDevice() returning null (0) once track.stop() is called.
+        var simulatedRoutedDeviceType = AudioDeviceLatency.TYPE_BLUETOOTH_A2DP
+        val clockTracker = AcousticClockTracker()
+        // Capture initialDeviceType before stopTrack() runs, mirroring drainAndReleaseAudioTrack()
+        val deviceTracker = DrainDeviceTracker(
+            acousticClockTracker = clockTracker,
+            initialDeviceType = simulatedRoutedDeviceType,
+        )
+
+        var clockMs = 0L
+        var released = false
+        val outcome = AudioTrackDrainHelper.drain(
+            gen = 1L,
+            expectedEndFrames = 12_000L,
+            sampleRateHz = 24_000,
+            defaultHalDrainMs = 350L,
+            maxHalDrainMs = 1_500L,
+            currentGen = { 1L },
+            nowMs = { clockMs },
+            stopTrack = {
+                // Android clears routedDevice after track.stop()
+                simulatedRoutedDeviceType = 0
+            },
+            readHead = { 12_000L },
+            readDeviceLatencyInfo = {
+                deviceTracker.currentLatencyInfo(simulatedRoutedDeviceType)
+            },
+            sleepMs = { dt -> clockMs += dt },
+            onBeforeRelease = {},
+            releaseTrackIfSameGen = { released = true },
+        )
+
+        assertEquals(AudioTrackDrainHelper.DrainOutcome.COMPLETED, outcome)
+        assertTrue(released)
+        assertEquals(0, simulatedRoutedDeviceType)
+        assertEquals(AudioTrackDrainHelper.UNCALIBRATED_BLUETOOTH_DRAIN_MS, clockMs)
+    }
+
+    @Test
+    fun utteranceProgressRouterDropsLateCallbacksAfterCancellationAndDeliversUncancelledCallbacks() {
+        val router = TtsLookaheadEngine.UtteranceProgressRouter()
+
+        // 1. Active uncancelled standard utterance receives callbacks and delivers markers + Done
+        val liveUtterance = TtsLookaheadEngine.ActiveUtterance(
+            spokenText = "Hello world today.",
+            isLookahead = false,
+        )
+        router.register("u-live", liveUtterance)
+        router.onBeginSynthesis("u-live", 24_000, WavAudioUtils.ENCODING_PCM_16BIT, 1)
+        router.onAudioAvailable("u-live", byteArrayOf(1, 2, 3, 4))
+        router.onRangeStart("u-live", start = 0, end = 5, frame = 480)
+        router.onRangeStart("u-live", start = 6, end = 11, frame = 2_400)
+        router.onDone("u-live")
+
+        val liveEvents = generateSequence { liveUtterance.queue.poll() }.toList()
+        assertEquals(3, liveEvents.size)
+        assertTrue(liveEvents[0] is TtsLookaheadEngine.SynthEvent.Begin)
+        assertTrue(liveEvents[1] is TtsLookaheadEngine.SynthEvent.Chunk)
+        assertEquals(TtsLookaheadEngine.SynthEvent.Done, liveEvents[2])
+        assertEquals(
+            listOf(
+                WordMarker(frame = 480, charStart = 0, charEnd = 5),
+                WordMarker(frame = 2_400, charStart = 6, charEnd = 11),
+            ),
+            liveUtterance.markers.toList(),
+        )
+
+        // 1b. AOSP FileSynthesisCallback swapped utterance flushes pending low-frame markers on Done
+        val swappedUtterance = TtsLookaheadEngine.ActiveUtterance(
+            spokenText = "Hello world today.",
+            isLookahead = false,
+        )
+        router.register("u-swapped", swappedUtterance)
+        router.onRangeStart("u-swapped", start = 2_400, end = 6, frame = 11)
+        router.onDone("u-swapped")
+        assertEquals(
+            listOf(WordMarker(frame = 2_400, charStart = 6, charEnd = 11)),
+            swappedUtterance.markers.toList(),
+        )
+
+        // 2. Cancelled utterance drops late UtteranceProgressListener callbacks completely
+        val cancelledUtterance = TtsLookaheadEngine.ActiveUtterance(
+            spokenText = "Cancelled sentence.",
+            isLookahead = true,
+        )
+        router.register("u-cancel", cancelledUtterance)
+        router.cancelUtterance("u-cancel")
+        assertTrue(cancelledUtterance.cancelled.get())
+
+        // Late Binder callbacks arrive after pause/cancel
+        router.onBeginSynthesis("u-cancel", 24_000, WavAudioUtils.ENCODING_PCM_16BIT, 1)
+        router.onAudioAvailable("u-cancel", byteArrayOf(9, 8, 7, 6))
+        router.onRangeStart("u-cancel", start = 0, end = 9, frame = 480)
+        router.onDone("u-cancel")
+        router.onError("u-cancel", -1)
+        router.onStop("u-cancel")
+
+        val cancelledEvents = generateSequence { cancelledUtterance.queue.poll() }.toList()
+        assertEquals(listOf(TtsLookaheadEngine.SynthEvent.Stopped), cancelledEvents)
+        assertTrue(cancelledUtterance.markers.isEmpty())
+    }
+
+    @Test
+    fun rapidPauseThenResumeSkipsStaleAsyncTtsStopAndBlocksStaleSynthesisSubmission() = runBlocking {
+        val ttsLock = Any()
+        val generationCounter = AtomicLong(1L)
+        val stopCalls = AtomicInteger(0)
+
+        // 1. Rapid pause() -> playOrResume(): hold ttsLock while pause() schedules async stop,
+        // then advance generation (simulating playOrResume) BEFORE async stop acquires ttsLock.
+        val stopJob: Job
+        synchronized(ttsLock) {
+            val pausedGen = generationCounter.incrementAndGet() // gen = 2
+            stopJob = PauseSynthesisGuard.launchPauseStop(
+                scope = this,
+                ioDispatcher = Dispatchers.IO,
+                ttsLock = ttsLock,
+                pausedGen = pausedGen,
+                currentGen = { generationCounter.get() },
+                stopTts = { stopCalls.incrementAndGet() },
+            )
+            // User rapidly taps playOrResume() before IO stop runs: bumps generation to 3
+            val resumedGen = generationCounter.incrementAndGet()
+            assertEquals(3L, resumedGen)
+        }
+        stopJob.join()
+        assertEquals("Rapid pause->resume must not kill resumed generation's TTS", 0, stopCalls.get())
+
+        // 2. Normal pause() without resume: generation stays at pausedGen -> async IO stop executes
+        val normalPauseGen = generationCounter.incrementAndGet() // gen = 4
+        PauseSynthesisGuard.launchPauseStop(
+            scope = this,
+            ioDispatcher = Dispatchers.IO,
+            ttsLock = ttsLock,
+            pausedGen = normalPauseGen,
+            currentGen = { generationCounter.get() },
+            stopTts = { stopCalls.incrementAndGet() },
+        ).join()
+        assertEquals(1, stopCalls.get())
+
+        // 3. Stale synthesis submission from old gen or cancelled utterance is blocked under ttsLock
+        val staleGenUtterance = TtsLookaheadEngine.ActiveUtterance("Stale", isLookahead = false)
+        assertFalse(
+            PauseSynthesisGuard.shouldSubmitSynthesis(
+                expectedGen = normalPauseGen - 1,
+                currentGen = generationCounter.get(),
+                isUtteranceCancelled = staleGenUtterance.cancelled.get(),
+            ),
+        )
+        staleGenUtterance.cancelled.set(true)
+        assertFalse(
+            PauseSynthesisGuard.shouldSubmitSynthesis(
+                expectedGen = normalPauseGen,
+                currentGen = generationCounter.get(),
+                isUtteranceCancelled = staleGenUtterance.cancelled.get(),
+            ),
+        )
     }
 
     @Test
