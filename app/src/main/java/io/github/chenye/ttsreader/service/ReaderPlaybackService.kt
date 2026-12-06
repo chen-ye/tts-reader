@@ -25,6 +25,7 @@ import io.github.chenye.ttsreader.model.SentenceSegment
 import io.github.chenye.ttsreader.model.TextProgressMapper
 import io.github.chenye.ttsreader.storage.ReaderPreferences
 import io.github.chenye.ttsreader.tts.PlaybackEngineState
+import io.github.chenye.ttsreader.tts.PlaybackPhase
 import io.github.chenye.ttsreader.tts.TtsLookaheadEngine
 import io.github.chenye.ttsreader.ui.ReaderActivity
 import kotlinx.coroutines.CoroutineScope
@@ -46,16 +47,20 @@ import java.util.concurrent.atomic.AtomicReference
 data class PlaybackSnapshot(
     val documentId: String? = null,
     val title: String = "",
-    val isPlaying: Boolean = false,
-    val isBuffering: Boolean = false,
+    val phase: PlaybackPhase = PlaybackPhase.Idle,
     val currentSentenceIndex: Int = 0,
     val currentCharOffsetInSentence: Int = 0,
     val activeWordRange: IntRange? = null,
     val progressPercent: Int = 0,
     val bufferedAheadMs: Long = 0L,
     val totalSentences: Int = 0,
-    val statusError: String? = null,
-)
+) {
+    val isActive: Boolean get() = phase.isActive
+    val isPlaying: Boolean get() = phase is PlaybackPhase.Playing
+    val isBuffering: Boolean get() = phase is PlaybackPhase.Buffering
+    val statusError: String? get() = (phase as? PlaybackPhase.Error)?.message
+    val completionToken: Long get() = (phase as? PlaybackPhase.Completed)?.completionToken ?: 0L
+}
 
 class ReaderPlaybackService : Service() {
 
@@ -86,12 +91,12 @@ class ReaderPlaybackService : Service() {
     private data class SessionStateKey(
         val stateCode: Int,
         val percent: Int,
+        val errorMessage: String? = null,
     )
 
     private data class NotificationKey(
         val docId: String?,
-        val isPlaying: Boolean,
-        val isBuffering: Boolean,
+        val isActive: Boolean,
         val sentenceIndex: Int,
         val percent: Int,
         val totalSentences: Int,
@@ -121,7 +126,7 @@ class ReaderPlaybackService : Service() {
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                if (engine.state.value.isPlaying) {
+                if (engine.state.value.isActive) {
                     wasPlayingBeforeTransientLoss = true
                     engine.pause()
                     flushCursorNow(force = true)
@@ -242,7 +247,7 @@ class ReaderPlaybackService : Service() {
                 handlePlay()
             }
             ACTION_TOGGLE_PLAY_PAUSE -> {
-                if (engine.state.value.isPlaying) handlePause() else handlePlay()
+                if (engine.state.value.isActive) handlePause() else handlePlay()
             }
             ACTION_PLAY -> handlePlay()
             ACTION_PAUSE -> handlePause()
@@ -271,7 +276,7 @@ class ReaderPlaybackService : Service() {
                 val percent = intent.getLongExtra(EXTRA_PERCENT, 0L)
                 val segments = DocumentRepository.state.value.segments
                 val targetIdx = TextProgressMapper.resolveSentenceForPercent(segments, percent)
-                val autoPlay = engine.state.value.isPlaying || requestAudioFocus()
+                val autoPlay = engine.state.value.isActive || requestAudioFocus()
                 if (autoPlay) ensureForegroundStarted()
                 engine.jumpToSentence(targetIdx, autoPlay = autoPlay)
                 flushCursorNow(force = true)
@@ -371,7 +376,7 @@ class ReaderPlaybackService : Service() {
         val segments = DocumentRepository.state.value.segments
         if (segments.isEmpty()) return
         val next = (engine.state.value.currentSentenceIndex + delta).coerceIn(0, segments.lastIndex)
-        val shouldPlay = engine.state.value.isPlaying || requestAudioFocus()
+        val shouldPlay = engine.state.value.isActive || requestAudioFocus()
         if (shouldPlay) {
             ensureForegroundStarted()
         }
@@ -386,7 +391,7 @@ class ReaderPlaybackService : Service() {
             val segments = DocumentRepository.state.value.segments
             if (segments.isEmpty()) return@launch
             val targetIdx = TextProgressMapper.resolveSentenceForPercent(segments, percentPos)
-            val shouldPlay = engine.state.value.isPlaying || requestAudioFocus()
+            val shouldPlay = engine.state.value.isActive || requestAudioFocus()
             if (shouldPlay) {
                 ensureForegroundStarted()
             }
@@ -418,8 +423,9 @@ class ReaderPlaybackService : Service() {
         )
 
         DocumentRepository.updatePlaybackCursor(doc?.id, engineState.currentSentenceIndex)
-        if (engineState.completionToken != lastSeenCompletionToken) {
-            lastSeenCompletionToken = engineState.completionToken
+        val completedPhase = engineState.phase as? PlaybackPhase.Completed
+        if (completedPhase != null && completedPhase.completionToken != lastSeenCompletionToken) {
+            lastSeenCompletionToken = completedPhase.completionToken
             lastProgressPersistElapsedMs = SystemClock.elapsedRealtime()
             DocumentRepository.flushPlaybackCursor(
                 context = applicationContext,
@@ -427,7 +433,7 @@ class ReaderPlaybackService : Service() {
                 sentenceIndex = engineState.currentSentenceIndex,
                 force = true,
             )
-        } else if (engineState.isPlaying) {
+        } else if (engineState.isActive) {
             val nowMs = SystemClock.elapsedRealtime()
             if (nowMs - lastProgressPersistElapsedMs >= PROGRESS_PERSIST_INTERVAL_MS) {
                 lastProgressPersistElapsedMs = nowMs
@@ -443,15 +449,13 @@ class ReaderPlaybackService : Service() {
         _playbackSnapshot.value = PlaybackSnapshot(
             documentId = doc?.id,
             title = doc?.title.orEmpty(),
-            isPlaying = engineState.isPlaying,
-            isBuffering = engineState.isBuffering,
+            phase = engineState.phase,
             currentSentenceIndex = engineState.currentSentenceIndex,
             currentCharOffsetInSentence = engineState.currentCharOffsetInSentence,
             activeWordRange = engineState.activeWordRange,
             progressPercent = percent,
             bufferedAheadMs = engineState.bufferedAheadMs,
             totalSentences = segments.size,
-            statusError = engineState.statusError,
         )
 
         val rawTitle = doc?.title.orEmpty()
@@ -503,16 +507,28 @@ class ReaderPlaybackService : Service() {
                 }
             }
 
-            val stateCode = when {
-                req.engineState.isBuffering -> PlaybackState.STATE_BUFFERING
-                req.engineState.isPlaying -> PlaybackState.STATE_PLAYING
-                req.totalSentences > 0 -> PlaybackState.STATE_PAUSED
-                else -> PlaybackState.STATE_STOPPED
+            val stateCode = when (req.engineState.phase) {
+                is PlaybackPhase.Buffering -> PlaybackState.STATE_BUFFERING
+                PlaybackPhase.Playing -> PlaybackState.STATE_PLAYING
+                is PlaybackPhase.Paused -> PlaybackState.STATE_PAUSED
+                is PlaybackPhase.Error -> PlaybackState.STATE_ERROR
+                PlaybackPhase.Idle,
+                is PlaybackPhase.Completed,
+                -> if (req.totalSentences > 0) PlaybackState.STATE_PAUSED else PlaybackState.STATE_STOPPED
             }
-            val sessionKey = SessionStateKey(stateCode = stateCode, percent = req.percent)
+            val errorMessage = (req.engineState.phase as? PlaybackPhase.Error)?.message
+            val sessionKey = SessionStateKey(
+                stateCode = stateCode,
+                percent = req.percent,
+                errorMessage = errorMessage,
+            )
             if (sessionKey != bgLastSessionStateKey) {
                 bgLastSessionStateKey = sessionKey
-                val playbackState = buildPlaybackState(stateCode = stateCode, percent = req.percent)
+                val playbackState = buildPlaybackState(
+                    stateCode = stateCode,
+                    percent = req.percent,
+                    errorMessage = errorMessage,
+                )
                 if (!serviceDestroyed.get()) {
                     runCatching {
                         mediaSession.setPlaybackState(playbackState)
@@ -531,8 +547,7 @@ class ReaderPlaybackService : Service() {
             ) {
                 val notificationKey = NotificationKey(
                     docId = req.docId,
-                    isPlaying = req.engineState.isPlaying,
-                    isBuffering = req.engineState.isBuffering,
+                    isActive = req.engineState.isActive,
                     sentenceIndex = req.engineState.currentSentenceIndex,
                     percent = req.percent,
                     totalSentences = req.totalSentences,
@@ -564,8 +579,12 @@ class ReaderPlaybackService : Service() {
         }
     }
 
-    private fun buildPlaybackState(stateCode: Int, percent: Int): PlaybackState {
-        return PlaybackState.Builder()
+    private fun buildPlaybackState(
+        stateCode: Int,
+        percent: Int,
+        errorMessage: String? = null,
+    ): PlaybackState {
+        val builder = PlaybackState.Builder()
             .setActions(
                 PlaybackState.ACTION_PLAY or
                     PlaybackState.ACTION_PAUSE or
@@ -577,6 +596,10 @@ class ReaderPlaybackService : Service() {
             )
             // 0..100 text-progress model with speed=0f so MediaSession never drifts in time.
             .setState(stateCode, percent.toLong(), 0.0f)
+        if (stateCode == PlaybackState.STATE_ERROR && errorMessage != null) {
+            builder.setErrorMessage(errorMessage)
+        }
+        return builder
             .addCustomAction(
                 PlaybackState.CustomAction.Builder(
                     ACTION_REWIND_15S,
@@ -613,8 +636,7 @@ class ReaderPlaybackService : Service() {
         lastForegroundNotificationKey.set(
             NotificationKey(
                 docId = doc?.id,
-                isPlaying = engineState.isPlaying,
-                isBuffering = engineState.isBuffering,
+                isActive = engineState.isActive,
                 sentenceIndex = engineState.currentSentenceIndex,
                 percent = percent,
                 totalSentences = docState.segments.size,
@@ -658,7 +680,18 @@ class ReaderPlaybackService : Service() {
             servicePendingIntent(ACTION_PREV_SENTENCE, 22),
         ).build()
 
-        val playPauseAction = if (engineState.isPlaying) {
+        val isActive = when (engineState.phase) {
+            is PlaybackPhase.Buffering,
+            PlaybackPhase.Playing,
+            -> true
+            PlaybackPhase.Idle,
+            is PlaybackPhase.Paused,
+            is PlaybackPhase.Completed,
+            is PlaybackPhase.Error,
+            -> false
+        }
+
+        val playPauseAction = if (isActive) {
             Notification.Action.Builder(
                 Icon.createWithResource(applicationContext, R.drawable.ic_pause),
                 "Pause",
@@ -690,7 +723,7 @@ class ReaderPlaybackService : Service() {
             .setContentText(currentSentence)
             .setSubText("$percent% • ${engineState.currentSentenceIndex + 1}/${totalSentences.coerceAtLeast(1)}")
             .setContentIntent(openIntent)
-            .setOngoing(engineState.isPlaying)
+            .setOngoing(isActive)
             .setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .addAction(rewindAction)

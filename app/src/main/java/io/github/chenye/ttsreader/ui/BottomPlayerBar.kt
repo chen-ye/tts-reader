@@ -24,13 +24,82 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.chenye.ttsreader.R
 import io.github.chenye.ttsreader.service.PlaybackSnapshot
+import io.github.chenye.ttsreader.tts.PlaybackPhase
 import kotlin.math.roundToLong
+
+internal enum class SeekBarStatusTone {
+    SECONDARY,
+    NEGATIVE,
+}
+
+internal data class SeekBarStatusPresentation(
+    val leftText: String,
+    val leftIsPrimary: Boolean,
+    val rightText: String,
+    val rightTone: SeekBarStatusTone,
+    val isBufferingRequired: Boolean,
+)
+
+internal fun buildSeekBarStatusPresentation(
+    playback: PlaybackSnapshot,
+    hasDocument: Boolean,
+    totalSegments: Int,
+    displayPercent: Int,
+): SeekBarStatusPresentation {
+    if (!hasDocument) {
+        return SeekBarStatusPresentation(
+            leftText = "Ready to read",
+            leftIsPrimary = false,
+            rightText = "",
+            rightTone = SeekBarStatusTone.SECONDARY,
+            isBufferingRequired = false,
+        )
+    }
+
+    val effectiveTotal = if (playback.totalSentences > 0) playback.totalSentences else totalSegments
+    val total = effectiveTotal.coerceAtLeast(1)
+    val currentSentence = (playback.currentSentenceIndex + 1).coerceIn(1, total)
+    val clampedPercent = displayPercent.coerceIn(0, 100)
+    val leftText = "Sentence $currentSentence of $total · $clampedPercent%"
+
+    val bufferedSeconds = (playback.bufferedAheadMs / 1000L).coerceAtLeast(0L)
+    val isBufferingRequired = when (playback.phase) {
+        is PlaybackPhase.Buffering -> true
+        PlaybackPhase.Playing -> playback.bufferedAheadMs <= 0L
+        PlaybackPhase.Idle,
+        is PlaybackPhase.Paused,
+        is PlaybackPhase.Completed,
+        is PlaybackPhase.Error,
+        -> false
+    }
+    val statusError = playback.statusError
+
+    val rightText = statusError ?: "${bufferedSeconds}s buffered"
+    val rightTone = if (statusError != null || isBufferingRequired) {
+        SeekBarStatusTone.NEGATIVE
+    } else {
+        SeekBarStatusTone.SECONDARY
+    }
+
+    return SeekBarStatusPresentation(
+        leftText = leftText,
+        leftIsPrimary = true,
+        rightText = rightText,
+        rightTone = rightTone,
+        isBufferingRequired = isBufferingRequired,
+    )
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -74,43 +143,66 @@ fun BottomPlayerBar(
                     .padding(horizontal = 18.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val effectiveTotal = if (playback.totalSentences > 0) playback.totalSentences else totalSegments
-                    val total = effectiveTotal.coerceAtLeast(1)
-                    val sentenceDisplay = if (hasDocument) {
-                        "Sentence ${playback.currentSentenceIndex + 1} of $total"
-                    } else {
-                        "Ready to read"
-                    }
-                    Text(
-                        text = sentenceDisplay,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                val status = buildSeekBarStatusPresentation(
+                    playback = playback,
+                    hasDocument = hasDocument,
+                    totalSegments = totalSegments,
+                    displayPercent = displayPercent,
+                )
+                val tabularLabelStyle = MaterialTheme.typography.labelMedium.copy(
+                    fontFeatureSettings = "tnum",
+                )
 
-                    val bufferLabel = when {
-                        !hasDocument -> ""
-                        playback.statusError != null -> playback.statusError
-                        playback.isBuffering -> "Synthesizing…"
-                        playback.bufferedAheadMs > 0L -> "$displayPercent% • ${(playback.bufferedAheadMs / 1000L)}s ahead"
-                        else -> "$displayPercent%"
-                    }
+                SeekBarMetaRow(
+                    minHorizontalGap = 12.dp,
+                    verticalGap = 2.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
                     Text(
-                        text = bufferLabel,
-                        style = MaterialTheme.typography.labelMedium,
+                        text = status.leftText,
+                        style = if (status.leftIsPrimary) {
+                            tabularLabelStyle
+                        } else {
+                            MaterialTheme.typography.labelMedium
+                        },
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        color = if (playback.statusError != null) {
-                            MaterialTheme.colorScheme.error
-                        } else {
+                        color = if (status.leftIsPrimary) {
                             MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
                         },
                     )
+
+                    if (status.rightText.isNotEmpty()) {
+                        val rightColor = when (status.rightTone) {
+                            SeekBarStatusTone.SECONDARY -> MaterialTheme.colorScheme.secondary
+                            SeekBarStatusTone.NEGATIVE -> MaterialTheme.colorScheme.error
+                        }
+                        val rightModifier = if (status.isBufferingRequired && playback.statusError == null) {
+                            Modifier.semantics { stateDescription = "Buffering" }
+                        } else {
+                            Modifier
+                        }
+                        Text(
+                            text = status.rightText,
+                            style = if (playback.statusError == null) {
+                                tabularLabelStyle
+                            } else {
+                                MaterialTheme.typography.labelMedium
+                            },
+                            fontWeight = if (status.rightTone == SeekBarStatusTone.NEGATIVE) {
+                                FontWeight.SemiBold
+                            } else {
+                                FontWeight.Medium
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = rightColor,
+                            modifier = rightModifier,
+                        )
+                    }
                 }
 
                 Slider(
@@ -153,6 +245,17 @@ fun BottomPlayerBar(
                         )
                     }
 
+                    val playPauseModifier = if (playback.phase is PlaybackPhase.Buffering) {
+                        Modifier
+                            .size(54.dp)
+                            .semantics {
+                                contentDescription = "Pause"
+                                stateDescription = "Buffering"
+                            }
+                    } else {
+                        Modifier.size(54.dp)
+                    }
+
                     FilledIconButton(
                         onClick = onPlayPause,
                         enabled = hasDocument,
@@ -161,21 +264,32 @@ fun BottomPlayerBar(
                             containerColor = MaterialTheme.colorScheme.primary,
                             contentColor = MaterialTheme.colorScheme.onPrimary,
                         ),
-                        modifier = Modifier.size(54.dp),
+                        modifier = playPauseModifier,
                     ) {
-                        if (playback.isBuffering && playback.isPlaying) {
-                            CircularProgressIndicator(
-                                color = MaterialTheme.colorScheme.onPrimary,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(22.dp),
-                            )
-                        } else {
-                            Icon(
-                                painter = painterResource(
-                                    if (playback.isPlaying) R.drawable.ic_pause else R.drawable.ic_play,
-                                ),
-                                contentDescription = if (playback.isPlaying) "Pause" else "Play",
-                            )
+                        when (playback.phase) {
+                            is PlaybackPhase.Buffering -> {
+                                CircularProgressIndicator(
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
+                            PlaybackPhase.Playing -> {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_pause),
+                                    contentDescription = "Pause",
+                                )
+                            }
+                            PlaybackPhase.Idle,
+                            is PlaybackPhase.Paused,
+                            is PlaybackPhase.Completed,
+                            is PlaybackPhase.Error,
+                            -> {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_play),
+                                    contentDescription = "Play",
+                                )
+                            }
                         }
                     }
 
@@ -201,6 +315,66 @@ fun BottomPlayerBar(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * Places the start and end metadata labels on one baseline-centered row when they fit
+ * with at least [minHorizontalGap] between them, wrapping cleanly onto two compact lines
+ * at large font scales or with long status error copy so labels never collide or drop %.
+ */
+@Composable
+private fun SeekBarMetaRow(
+    minHorizontalGap: Dp,
+    verticalGap: Dp,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    Layout(
+        content = content,
+        modifier = modifier,
+    ) { measurables, constraints ->
+        if (measurables.isEmpty()) {
+            return@Layout layout(constraints.minWidth, 0) {}
+        }
+        val childConstraints = constraints.copy(minWidth = 0, minHeight = 0)
+        val placeables = measurables.map { it.measure(childConstraints) }
+        val maxWidth = if (constraints.hasBoundedWidth) {
+            constraints.maxWidth
+        } else {
+            val gapPx = minHorizontalGap.roundToPx()
+            placeables.sumOf { it.width } + gapPx * (placeables.size - 1).coerceAtLeast(0)
+        }
+
+        if (placeables.size == 1) {
+            val only = placeables[0]
+            return@Layout layout(maxWidth, only.height) {
+                only.placeRelative(0, 0)
+            }
+        }
+
+        val left = placeables[0]
+        val right = placeables[1]
+        val horizontalGapPx = minHorizontalGap.roundToPx()
+        val fitsOnOneLine = left.width + horizontalGapPx + right.width <= maxWidth
+
+        if (fitsOnOneLine) {
+            val height = maxOf(left.height, right.height)
+            layout(maxWidth, height) {
+                left.placeRelative(0, (height - left.height) / 2)
+                right.placeRelative(
+                    (maxWidth - right.width).coerceAtLeast(0),
+                    (height - right.height) / 2,
+                )
+            }
+        } else {
+            val verticalGapPx = verticalGap.roundToPx()
+            val height = left.height + verticalGapPx + right.height
+            layout(maxWidth, height) {
+                left.placeRelative(0, 0)
+                right.placeRelative(0, left.height + verticalGapPx)
             }
         }
     }

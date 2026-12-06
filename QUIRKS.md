@@ -106,6 +106,15 @@ Neural on-device/cloud TTS voices impose hard per-utterance synthesis limits (e.
     - **Calibrated** (`AcousticClockTracker.hasLockedTimestampLatency() == true` via fresh `AudioTimestamp` EMA): `maxOf(defaultHalDrainMs, deviceLatencyMs + 120 ms)` (`DEFAULT_HAL_DRAIN_MS = 350` ms, `CALIBRATED_TAIL_SAFETY_MARGIN_MS = 120` ms), capped at `1_500` ms.
     - **Uncalibrated** (`hasLockedTimestampLatency() == false`): `maxOf(defaultHalDrainMs, uncalibratedFloor, deviceLatencyMs + 250 ms)` (`UNCALIBRATED_TAIL_SAFETY_MARGIN_MS = 250` ms), using `UNCALIBRATED_LOCAL_DRAIN_MS = 400` ms for local/wired routes and `UNCALIBRATED_BLUETOOTH_DRAIN_MS = 650` ms for Bluetooth/BLE/hearing-aid routes (`AudioDeviceLatency.isBluetoothType`), capped at `1_500` ms.
 
+### 4.4 Single-Flight TTS Binding, Cold-Queue Deferral & State Fencing (`TtsBindCoordinator` + `PlaybackStateReducer`)
+**Files**: [`app/src/main/java/io/github/chenye/ttsreader/tts/TtsBindCoordinator.kt`](app/src/main/java/io/github/chenye/ttsreader/tts/TtsBindCoordinator.kt), [`app/src/main/java/io/github/chenye/ttsreader/tts/PlaybackStateMachine.kt`](app/src/main/java/io/github/chenye/ttsreader/tts/PlaybackStateMachine.kt), [`app/src/main/java/io/github/chenye/ttsreader/tts/PlaybackPlatform.kt`](app/src/main/java/io/github/chenye/ttsreader/tts/PlaybackPlatform.kt)
+
+- **Quirk**: Concurrent play/seek/settings calls race `TextToSpeech` async initialization (`onInit`) and `shutdown()`; submitting lookahead before a cold engine emits `onBeginSynthesis` stalls Chunk 0 behind Chunk 1 on single-thread engine queues; and synthesis timeouts or dead binders leave a `Bound` handle poisoned until explicit rebind.
+- **Mitigation**:
+  - `TtsBindCoordinator` serializes binding across `Unbound -> Binding -> Bound -> Released` while keeping `createAndInit` / `shutdown` outside `ttsLock`, cleanly shuts down orphaned/cancelled instances, and exposes `currentBoundInstanceLocked()` so `submitSynthesizeToFile` never calls `synthesizeToFile` on an invalidated instance.
+  - On poll timeouts or `ERROR` / `ERROR_SERVICE`, `TtsLookaheadEngine` calls `invalidateIfMatches(expectedInstance = engine)` so the next play binds a fresh instance, and `markFirstUtteranceSubmittedLocked` defers lookahead on cold first utterances until `SynthEvent.Begin` (while warm seeks prefetch immediately).
+  - `PlaybackStateReducer` + `generationCounter` fencing enforce valid `PlaybackPhase` transitions, with `PlaybackPlatform` providing the JVM test seam for `TtsLookaheadEngineStateTest` and `PlaybackStateMachineTest`.
+
 ---
 
 ## 5. Chrome / WebView Extraction Context

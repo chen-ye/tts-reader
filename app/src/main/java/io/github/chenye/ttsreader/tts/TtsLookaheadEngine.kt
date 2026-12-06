@@ -1,20 +1,11 @@
 package io.github.chenye.ttsreader.tts
 
 import android.content.Context
-import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioTimestamp
-import android.media.AudioTrack
-import android.os.Bundle
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
-import android.speech.tts.Voice
-import android.util.Log
 import io.github.chenye.ttsreader.model.SentenceSegment
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
@@ -22,16 +13,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.RandomAccessFile
 import java.util.Collections
-import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
@@ -39,26 +27,18 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.coroutineContext
 
-data class PlaybackEngineState(
-    val isPlaying: Boolean = false,
-    val isBuffering: Boolean = false,
-    val currentSentenceIndex: Int = 0,
-    val currentCharOffsetInSentence: Int = 0,
-    val activeWordRange: IntRange? = null,
-    val bufferedAheadMs: Long = 0L,
-    val totalSentences: Int = 0,
-    val statusError: String? = null,
-    val completionToken: Long = 0L,
-)
-
-class TtsLookaheadEngine(
-    private val context: Context,
+class TtsLookaheadEngine internal constructor(
+    private val platform: PlaybackPlatform,
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    constructor(context: Context) : this(AndroidPlaybackPlatform(context.applicationContext))
+
+    private val scope = CoroutineScope(SupervisorJob() + platform.ioDispatcher)
     private val bufferModel = LookaheadBufferModel()
     private val postProcessor = ChunkPostProcessor()
     private val generationCounter = AtomicLong(0L)
+    private val completionCounter = AtomicLong(0L)
     private val ttsLock = Any()
     private val stateLock = Any()
     private val audioTrackLock = Any()
@@ -97,18 +77,6 @@ class TtsLookaheadEngine(
     private var targetChunkChars: Int = SynthChunkPacker.DEFAULT_TARGET_CHUNK_CHARS
 
     @Volatile
-    private var tts: TextToSpeech? = null
-
-    @Volatile
-    private var boundEnginePackage: String? = null
-
-    private var cachedVoicesByLowerName: Map<String, Voice> = emptyMap()
-    private var appliedVoiceName: String? = null
-
-    @Volatile
-    private var isPausedFlag = false
-
-    @Volatile
     private var currentChunkIndex = 0
 
     @Volatile
@@ -118,7 +86,7 @@ class TtsLookaheadEngine(
     private var currentByteOffset = 0
 
     @Volatile
-    private var audioTrack: AudioTrack? = null
+    private var audioTrack: AudioTrackHandle? = null
     private var trackSampleRate = 0
     private var trackEncoding = 0
     private var trackChannels = 0
@@ -133,7 +101,7 @@ class TtsLookaheadEngine(
     private val acousticClockTracker = AcousticClockTracker()
     private val audioTimeline = AudioTimeline()
 
-    private var playbackJob: Job? = null
+    private var activePlaybackJob: Job? = null
     private val lookaheadController = LookaheadJobController(stateLock)
 
     @Volatile
@@ -161,7 +129,7 @@ class TtsLookaheadEngine(
         val cancelled: AtomicBoolean = AtomicBoolean(false),
     )
 
-    internal class UtteranceProgressRouter {
+    internal class UtteranceProgressRouter : TtsUtteranceCallbacks {
         private val activeUtterances = ConcurrentHashMap<String, ActiveUtterance>()
 
         fun register(utteranceId: String, utterance: ActiveUtterance) {
@@ -186,20 +154,25 @@ class TtsLookaheadEngine(
             }
         }
 
-        fun onBeginSynthesis(utteranceId: String?, sampleRateInHz: Int, audioFormat: Int, channelCount: Int) {
+        override fun onBeginSynthesis(
+            utteranceId: String?,
+            sampleRateInHz: Int,
+            audioFormat: Int,
+            channelCount: Int,
+        ) {
             val u = utteranceId?.let { activeUtterances[it] } ?: return
             if (u.cancelled.get()) return
             u.queue.offer(SynthEvent.Begin(sampleRateInHz, audioFormat, channelCount))
         }
 
-        fun onAudioAvailable(utteranceId: String?, audio: ByteArray?) {
+        override fun onAudioAvailable(utteranceId: String?, audio: ByteArray?) {
             if (audio == null || audio.isEmpty()) return
             val u = utteranceId?.let { activeUtterances[it] } ?: return
             if (u.cancelled.get()) return
             u.queue.offer(SynthEvent.Chunk(audio))
         }
 
-        fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
+        override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
             val u = utteranceId?.let { activeUtterances[it] } ?: return
             if (u.cancelled.get()) return
             val emitted = u.rangeDetector.onRangeStart(start = start, end = end, frame = frame)
@@ -210,7 +183,7 @@ class TtsLookaheadEngine(
             }
         }
 
-        fun onDone(utteranceId: String?) {
+        override fun onDone(utteranceId: String?) {
             val u = utteranceId?.let { activeUtterances[it] } ?: return
             if (u.cancelled.get()) return
             val flushed = u.rangeDetector.finish()
@@ -222,13 +195,13 @@ class TtsLookaheadEngine(
             u.queue.offer(SynthEvent.Done)
         }
 
-        fun onError(utteranceId: String?, errorCode: Int) {
+        override fun onError(utteranceId: String?, errorCode: Int) {
             val u = utteranceId?.let { activeUtterances[it] } ?: return
             if (u.cancelled.get()) return
             u.queue.offer(SynthEvent.Error(errorCode))
         }
 
-        fun onStop(utteranceId: String?) {
+        override fun onStop(utteranceId: String?) {
             val u = utteranceId?.let { activeUtterances[it] } ?: return
             if (u.cancelled.get()) return
             u.queue.offer(SynthEvent.Stopped)
@@ -277,8 +250,9 @@ class TtsLookaheadEngine(
     }
 
     private sealed interface ColdChunkOutcome {
-        data object Completed : ColdChunkOutcome
+        data class Completed(val producedAudio: Boolean) : ColdChunkOutcome
         data object DroppedByRemap : ColdChunkOutcome
+        data object RebindNeeded : ColdChunkOutcome
         data class AlreadyBuffered(
             val chunkIndex: Int,
             val chunk: SynthChunk,
@@ -294,8 +268,20 @@ class TtsLookaheadEngine(
         data object Failed : ColdChunkOutcome
     }
 
+    private enum class BufferedWriteOutcome {
+        Played,
+        Empty,
+        Failed,
+    }
+
+    private sealed interface SubmitSynthResult {
+        data object Cancelled : SubmitSynthResult
+        data object StaleBinding : SubmitSynthResult
+        data class Submitted(val status: Int, val isFirstUtteranceOnBound: Boolean) : SubmitSynthResult
+    }
+
     private data class LiveTrackState(
-        val track: AudioTrack,
+        val track: AudioTrackHandle,
         val sampleRate: Int,
         val encoding: Int,
         val channels: Int,
@@ -305,36 +291,15 @@ class TtsLookaheadEngine(
 
     private val utteranceRouter = UtteranceProgressRouter()
     private val inFlightSyntheses = mutableMapOf<Int, InFlightSynthesis>()
+    private val bindCoordinator = TtsBindCoordinator<TtsBindingHandle>(
+        ttsLock = ttsLock,
+        scope = scope,
+        createAndInit = { pkg -> platform.createAndInitTts(pkg, utteranceRouter) },
+        stopInstance = { it.stop() },
+        shutdownInstance = { it.shutdown() },
+    )
 
-    private val progressListener = object : UtteranceProgressListener() {
-        override fun onStart(utteranceId: String?) = Unit
-
-        override fun onBeginSynthesis(
-            utteranceId: String?,
-            sampleRateInHz: Int,
-            audioFormat: Int,
-            channelCount: Int,
-        ) = utteranceRouter.onBeginSynthesis(utteranceId, sampleRateInHz, audioFormat, channelCount)
-
-        override fun onAudioAvailable(utteranceId: String?, audio: ByteArray?) =
-            utteranceRouter.onAudioAvailable(utteranceId, audio)
-
-        override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) =
-            utteranceRouter.onRangeStart(utteranceId, start, end, frame)
-
-        override fun onDone(utteranceId: String?) =
-            utteranceRouter.onDone(utteranceId)
-
-        @Deprecated("Deprecated in Java")
-        override fun onError(utteranceId: String?) =
-            utteranceRouter.onError(utteranceId, TextToSpeech.ERROR_SYNTHESIS)
-
-        override fun onError(utteranceId: String?, errorCode: Int) =
-            utteranceRouter.onError(utteranceId, errorCode)
-
-        override fun onStop(utteranceId: String?, interrupted: Boolean) =
-            utteranceRouter.onStop(utteranceId)
-    }
+    internal fun ttsBindStateForTests(): TtsBindState<TtsBindingHandle> = bindCoordinator.snapshotState()
 
     fun setDocument(newSegments: List<SentenceSegment>, startIndex: Int = 0) {
         val gen = generationCounter.incrementAndGet()
@@ -357,29 +322,22 @@ class TtsLookaheadEngine(
             currentChunkIndex = packed.indexOfFirst { it.containsSegment(idx) }.coerceAtLeast(0)
             currentSentenceIndex = idx
             currentByteOffset = 0
-            isPausedFlag = false
-            _state.update { cur ->
+            transitionLocked(PlaybackAction.Reset) { cur ->
                 cur.copy(
-                    isPlaying = false,
-                    isBuffering = false,
                     currentSentenceIndex = idx,
                     currentCharOffsetInSentence = 0,
                     activeWordRange = null,
                     bufferedAheadMs = 0L,
                     totalSentences = newSegments.size,
-                    statusError = null,
                 )
             }
             idx
         }
-        Log.d(TAG, "setDocument segments=${newSegments.size} chunks=${chunks.size} start=$clamped gen=$gen")
+        platform.logDebug(TAG, "setDocument segments=${newSegments.size} chunks=${chunks.size} start=$clamped gen=$gen")
     }
 
     fun updateDocumentSegmentsPreservingPlayback(newSegments: List<SentenceSegment>) {
-        val currentState = _state.value
-        val wasPlaying = currentState.isPlaying
-        val wasPaused = isPausedFlag
-
+        var wasActive = false
         var droppedTargetSentence: Int? = null
         var resetToEmpty = false
         var preservedActive = false
@@ -388,6 +346,8 @@ class TtsLookaheadEngine(
         val completedDeferreds = mutableListOf<CompletableDeferred<SentenceAudioBuffer?>>()
 
         synchronized(stateLock) {
+            val currentState = _state.value
+            wasActive = currentState.isActive
             val oldSegments = segments
             if (oldSegments.isEmpty()) {
                 segments = newSegments
@@ -404,16 +364,13 @@ class TtsLookaheadEngine(
                 currentChunkIndex = 0
                 currentSentenceIndex = 0
                 currentByteOffset = 0
-                _state.update { cur ->
+                transitionLocked(PlaybackAction.Reset) { cur ->
                     cur.copy(
-                        isPlaying = false,
-                        isBuffering = false,
                         currentSentenceIndex = 0,
                         currentCharOffsetInSentence = 0,
                         activeWordRange = null,
                         bufferedAheadMs = 0L,
                         totalSentences = newSegments.size,
-                        statusError = null,
                     )
                 }
                 return
@@ -463,7 +420,7 @@ class TtsLookaheadEngine(
                     val oldChunkKeys = chunkKeys
                     val oldActiveChunk = oldChunks.getOrNull(currentChunkIndex)
                     val activeChunkAlreadyBufferedOrActive = oldActiveChunk != null &&
-                        (bufferModel.get(currentChunkIndex) != null || wasPlaying || currentChunkIndex in inFlightSyntheses)
+                        (bufferModel.get(currentChunkIndex) != null || wasActive || currentChunkIndex in inFlightSyntheses)
 
                     val preservedSpan = if (activeChunkAlreadyBufferedOrActive) {
                         val mappedSpans = oldActiveChunk.sentenceSpans.mapNotNull { span ->
@@ -522,16 +479,26 @@ class TtsLookaheadEngine(
                         currentByteOffset = 0
                     }
 
-                    _state.update { cur ->
+                    val updateFields: (PlaybackEngineState) -> PlaybackEngineState = { cur ->
                         cur.copy(
                             currentSentenceIndex = newActiveSeg,
+                            currentCharOffsetInSentence = if (activeChunkPreserved) cur.currentCharOffsetInSentence else 0,
+                            activeWordRange = if (activeChunkPreserved) cur.activeWordRange else null,
                             totalSentences = newSegments.size,
                             bufferedAheadMs = bufferModel.unplayedBufferedMs(newActiveChunkIdx, currentByteOffset),
                         )
                     }
+                    if (currentState.phase is PlaybackPhase.Paused) {
+                        transitionLocked(
+                            action = PlaybackAction.Pause(newActiveSeg, currentByteOffset),
+                            updateFields = updateFields,
+                        )
+                    } else {
+                        _state.value = updateFields(currentState)
+                    }
                     preservedActive = true
                     genBefore = generationCounter.get()
-                    Log.d(
+                    platform.logDebug(
                         TAG,
                         "updateDocumentSegmentsPreservingPlayback preserved seg=$newActiveSeg chunk=$newActiveChunkIdx " +
                             "total=${newSegments.size} chunks=${newChunks.size} buffered=${bufferModel.bufferedIndices()}",
@@ -548,20 +515,17 @@ class TtsLookaheadEngine(
         when {
             resetToEmpty -> setDocument(emptyList(), 0)
             preservedActive -> {
-                if (wasPlaying) {
+                if (wasActive) {
                     ensureLookaheadRunning(genBefore)
                 }
             }
             droppedTargetSentence != null -> {
                 val target = droppedTargetSentence
-                Log.d(
+                platform.logDebug(
                     TAG,
                     "updateDocumentSegmentsPreservingPlayback active block dropped -> jumping to $target",
                 )
-                jumpToSentence(target, autoPlay = wasPlaying)
-                if (!wasPlaying && !wasPaused) {
-                    isPausedFlag = false
-                }
+                jumpToSentence(target, autoPlay = wasActive)
             }
         }
     }
@@ -574,7 +538,8 @@ class TtsLookaheadEngine(
         newBreathGroupChunkingEnabled: Boolean = breathGroupChunkingEnabled,
         newTargetChunkChars: Int = targetChunkChars,
     ) {
-        val markerSettingsChanged = enginePackage != newEnginePackage ||
+        val engineChanged = enginePackage != newEnginePackage
+        val markerSettingsChanged = engineChanged ||
             voiceName != newVoiceName ||
             speechRate != newSpeechRate
         val configChanged = markerSettingsChanged ||
@@ -583,10 +548,13 @@ class TtsLookaheadEngine(
             targetChunkChars != newTargetChunkChars
         if (!configChanged) return
 
-        val wasPlaying = _state.value.isPlaying
+        val wasActive = synchronized(stateLock) { _state.value.isActive }
         val gen = generationCounter.incrementAndGet()
-        if (segments.isNotEmpty()) {
+        if (segments.isNotEmpty() || wasActive) {
             cancelJobsAndAudio()
+        }
+        if (engineChanged) {
+            bindCoordinator.onEnginePackageChanged(newEnginePackage)
         }
 
         val targetChunkIdx = synchronized(stateLock) {
@@ -601,6 +569,9 @@ class TtsLookaheadEngine(
             targetChunkChars = newTargetChunkChars
 
             if (segments.isEmpty()) {
+                if (!wasActive && generationCounter.get() == gen && _state.value.phase is PlaybackPhase.Error) {
+                    transitionIfGenLocked(gen, PlaybackAction.Reset)
+                }
                 -1
             } else {
                 bufferModel.clear()
@@ -620,8 +591,9 @@ class TtsLookaheadEngine(
                 currentChunkIndex = chunkIdx
                 currentSentenceIndex = clampedSeg
                 currentByteOffset = 0
-                if (!wasPlaying && generationCounter.get() == gen) {
-                    _state.update { cur ->
+                if (!wasActive && generationCounter.get() == gen) {
+                    val curPhase = _state.value.phase
+                    val update: (PlaybackEngineState) -> PlaybackEngineState = { cur ->
                         cur.copy(
                             currentSentenceIndex = clampedSeg,
                             currentCharOffsetInSentence = 0,
@@ -629,27 +601,32 @@ class TtsLookaheadEngine(
                             bufferedAheadMs = 0L,
                         )
                     }
+                    when (curPhase) {
+                        is PlaybackPhase.Paused -> transitionIfGenLocked(gen, PlaybackAction.Pause(clampedSeg, 0), update)
+                        is PlaybackPhase.Error -> transitionIfGenLocked(gen, PlaybackAction.Reset, update)
+                        else -> _state.value = update(_state.value)
+                    }
                 }
                 chunkIdx
             }
         }
-        if (wasPlaying && targetChunkIdx >= 0 && generationCounter.get() == gen) {
+        if (wasActive && targetChunkIdx >= 0 && generationCounter.get() == gen) {
             playFromChunk(targetChunkIdx, 0)
         }
     }
 
     fun playOrResume() {
-        if (segments.isEmpty() || chunks.isEmpty()) return
-        if (_state.value.isPlaying) return
-        if (isPausedFlag) {
-            isPausedFlag = false
+        val (startChunk, startOffset) = synchronized(stateLock) {
+            if (segments.isEmpty() || chunks.isEmpty()) return
+            if (_state.value.isActive) return
+            currentChunkIndex to currentByteOffset
         }
-        playFromChunk(currentChunkIndex, currentByteOffset)
+        playFromChunk(startChunk, startOffset)
     }
 
     fun pause() {
-        if (!_state.value.isPlaying && !isPausedFlag) return
-        isPausedFlag = true
+        val activeBefore = synchronized(stateLock) { _state.value.isActive }
+        if (!activeBefore) return
         val pausedGen = generationCounter.incrementAndGet()
 
         // Pause/flush AudioTrack and capture acousticFrameAtPause FIRST so playback stops
@@ -659,18 +636,18 @@ class TtsLookaheadEngine(
         synchronized(audioTrackLock) {
             val track = audioTrack
             if (track != null) {
-                if (track.state == AudioTrack.STATE_INITIALIZED) {
-                    val rawHead = readPlaybackHeadUnsigned(track, 0L)
+                if (track.isInitialized) {
+                    val rawHead = track.readPlaybackHeadUnsigned(0L)
                     val totalWritten = trackFrameTracker.cumulativeWrittenFramesLong
-                    val routedType = runCatching { track.routedDevice?.type ?: 0 }.getOrDefault(0)
+                    val routedType = track.readRoutedDeviceType()
                     val deviceType = if (routedType != 0) {
                         lastRoutedDeviceType = routedType
                         routedType
                     } else {
                         lastRoutedDeviceType
                     }
-                    val ts = AudioTimestamp()
-                    val hasTs = runCatching { track.getTimestamp(ts) }.getOrDefault(false)
+                    val ts = AudioTimestampSample()
+                    val hasTs = track.readTimestamp(ts)
                     val frame = acousticClockTracker.update(
                         rawPlaybackHead = rawHead,
                         totalWrittenFrames = totalWritten,
@@ -684,9 +661,9 @@ class TtsLookaheadEngine(
                     timelineEntryAtPause = audioTimeline.entryAtFrame(frame)
                         ?: audioTimeline.lastEntry()?.takeIf { frame >= it.trackEndFrame }
                 }
-                runCatching { track.pause() }.let { }
-                runCatching { track.flush() }.let { }
-                val headAfterFlush = runCatching { track.playbackHeadPosition }.getOrDefault(0)
+                track.pause()
+                track.flush()
+                val headAfterFlush = track.readPlaybackHeadUnsigned(0L).toInt()
                 val headAfterFlushUnsigned = headAfterFlush.toLong() and 0xFFFF_FFFFL
                 trackFrameTracker.onTrackFlushed(headAfterFlush, pausedGen)
                 acousticClockTracker.resetForSeekOrFlush(headAfterFlushUnsigned, System.nanoTime())
@@ -700,10 +677,13 @@ class TtsLookaheadEngine(
         lookaheadController.cancelAndClear()?.cancel()
         clearInFlightSyntheses(cancelUtterances = true)
         utteranceRouter.cancelAll()
-        playbackJob?.cancel()
-        playbackJob = null
 
         val (curChunkIdx, pausedOffset, pos) = synchronized(stateLock) {
+            if (generationCounter.get() != pausedGen) return
+            val jobToCancel = activePlaybackJob
+            activePlaybackJob = null
+            jobToCancel?.cancel()
+
             val entry = timelineEntryAtPause
             val acousticFrame = acousticFrameAtPause
             when (entry) {
@@ -762,16 +742,18 @@ class TtsLookaheadEngine(
                     Triple(chunkIdx, effectiveOffset, resolved)
                 }
             }.also { (resolvedChunkIdx, resolvedOffset, resolvedPos) ->
-                _state.update { cur ->
-                    cur.copy(
-                        isPlaying = false,
-                        isBuffering = false,
-                        currentSentenceIndex = resolvedPos.segmentIndex,
-                        currentCharOffsetInSentence = resolvedPos.charOffsetInSentence,
-                        activeWordRange = resolvedPos.activeWordRange,
-                        bufferedAheadMs = bufferModel.unplayedBufferedMs(resolvedChunkIdx, resolvedOffset),
-                    )
-                }
+                transitionIfGenLocked(
+                    gen = pausedGen,
+                    action = PlaybackAction.Pause(resolvedPos.segmentIndex, resolvedOffset),
+                    updateFields = { cur ->
+                        cur.copy(
+                            currentSentenceIndex = resolvedPos.segmentIndex,
+                            currentCharOffsetInSentence = resolvedPos.charOffsetInSentence,
+                            activeWordRange = resolvedPos.activeWordRange,
+                            bufferedAheadMs = bufferModel.unplayedBufferedMs(resolvedChunkIdx, resolvedOffset),
+                        )
+                    },
+                )
             }
         }
 
@@ -779,27 +761,24 @@ class TtsLookaheadEngine(
         // on Binder IPC, while guarding against rapid pause() -> playOrResume() generation races.
         PauseSynthesisGuard.launchPauseStop(
             scope = scope,
-            ioDispatcher = Dispatchers.IO,
+            ioDispatcher = platform.ioDispatcher,
             ttsLock = ttsLock,
             pausedGen = pausedGen,
             currentGen = { generationCounter.get() },
-            stopTts = { runCatching { tts?.stop() }.let { } },
+            stopTts = { bindCoordinator.currentBoundInstanceLocked()?.stop() },
         )
-        Log.d(TAG, "pause chunk=$curChunkIdx sentence=${pos.segmentIndex} byteOffset=$pausedOffset")
+        platform.logDebug(TAG, "pause chunk=$curChunkIdx sentence=${pos.segmentIndex} byteOffset=$pausedOffset")
     }
 
     fun stop() {
-        isPausedFlag = false
         generationCounter.incrementAndGet()
         cancelJobsAndAudio()
         synchronized(stateLock) {
             currentChunkIndex = 0
             currentSentenceIndex = 0
             currentByteOffset = 0
-            _state.update { cur ->
+            transitionLocked(PlaybackAction.Reset) { cur ->
                 cur.copy(
-                    isPlaying = false,
-                    isBuffering = false,
                     currentSentenceIndex = 0,
                     currentCharOffsetInSentence = 0,
                     activeWordRange = null,
@@ -833,11 +812,13 @@ class TtsLookaheadEngine(
                 val frame = byteOff / cachedBuf.bytesPerFrame.coerceAtLeast(1)
                 val pos = existingChunk.resolvePlaybackPosition(cachedBuf.wordMarkers, frame, cachedBuf.totalFrames)
                 if (!autoPlay && generationCounter.get() == gen) {
-                    isPausedFlag = true
-                    _state.update { cur ->
+                    val inactiveAction = if (_state.value.phase is PlaybackPhase.Paused) {
+                        PlaybackAction.Pause(pos.segmentIndex, byteOff)
+                    } else {
+                        PlaybackAction.Reset
+                    }
+                    transitionIfGenLocked(gen, inactiveAction) { cur ->
                         cur.copy(
-                            isPlaying = false,
-                            isBuffering = false,
                             currentSentenceIndex = pos.segmentIndex,
                             currentCharOffsetInSentence = pos.charOffsetInSentence,
                             activeWordRange = pos.activeWordRange,
@@ -867,11 +848,13 @@ class TtsLookaheadEngine(
                 currentByteOffset = 0
                 val pos = ChunkPlaybackPosition(clampedSeg, 0, null)
                 if (!autoPlay && generationCounter.get() == gen) {
-                    isPausedFlag = true
-                    _state.update { cur ->
+                    val inactiveAction = if (_state.value.phase is PlaybackPhase.Paused) {
+                        PlaybackAction.Pause(pos.segmentIndex, 0)
+                    } else {
+                        PlaybackAction.Reset
+                    }
+                    transitionIfGenLocked(gen, inactiveAction) { cur ->
                         cur.copy(
-                            isPlaying = false,
-                            isBuffering = false,
                             currentSentenceIndex = pos.segmentIndex,
                             currentCharOffsetInSentence = pos.charOffsetInSentence,
                             activeWordRange = pos.activeWordRange,
@@ -885,13 +868,12 @@ class TtsLookaheadEngine(
         }
 
         if (autoPlay) {
-            isPausedFlag = false
             playFromChunk(targetChunkIdx, targetByteOffset)
         }
     }
 
     fun seekByAudioMs(deltaMs: Long) {
-        val wasPlaying = _state.value.isPlaying
+        val wasActive = synchronized(stateLock) { _state.value.isActive }
         val target = synchronized(stateLock) {
             val chunkList = chunks
             if (chunkList.isEmpty()) return
@@ -925,8 +907,13 @@ class TtsLookaheadEngine(
                 ChunkPlaybackPosition(chunk?.firstSegmentIndex ?: 0, 0, null)
             }
             currentSentenceIndex = resolved.segmentIndex
-            if (!wasPlaying && generationCounter.get() == gen) {
-                _state.update { cur ->
+            if (!wasActive && generationCounter.get() == gen) {
+                val inactiveAction = if (_state.value.phase is PlaybackPhase.Paused) {
+                    PlaybackAction.Pause(resolved.segmentIndex, targetOffset)
+                } else {
+                    PlaybackAction.Reset
+                }
+                transitionIfGenLocked(gen, inactiveAction) { cur ->
                     cur.copy(
                         currentSentenceIndex = resolved.segmentIndex,
                         currentCharOffsetInSentence = resolved.charOffsetInSentence,
@@ -937,8 +924,7 @@ class TtsLookaheadEngine(
             }
             targetIdx to targetOffset
         }
-        if (wasPlaying) {
-            isPausedFlag = false
+        if (wasActive) {
             playFromChunk(clampedChunkIdx, clampedByteOffset)
         }
     }
@@ -950,20 +936,10 @@ class TtsLookaheadEngine(
             markerTimebaseState.reset()
             bufferModel.clear()
             postProcessor.reset()
+            transitionLocked(PlaybackAction.Reset)
         }
         releaseAudioTrackImmediate()
-        val ttsToRelease = synchronized(ttsLock) {
-            val existing = tts
-            tts = null
-            boundEnginePackage = null
-            cachedVoicesByLowerName = emptyMap()
-            appliedVoiceName = null
-            existing
-        }
-        if (ttsToRelease != null) {
-            runCatching { ttsToRelease.stop() }.let { }
-            runCatching { ttsToRelease.shutdown() }.let { }
-        }
+        bindCoordinator.release()
     }
 
     private fun buildChunksByKey(
@@ -999,17 +975,19 @@ class TtsLookaheadEngine(
     }
 
     private fun cancelJobsAndAudio() {
-        playbackJob?.cancel()
-        playbackJob = null
+        val jobToCancel = synchronized(stateLock) {
+            val prev = activePlaybackJob
+            activePlaybackJob = null
+            prev
+        }
+        jobToCancel?.cancel()
         lookaheadController.cancelAndClear()?.cancel()
         clearInFlightSyntheses(cancelUtterances = false)
         utteranceRouter.cancelAll()
         synchronized(audioTrackLock) {
-            runCatching {
-                audioTrack?.pause()
-                audioTrack?.flush()
-            }.let { }
-            val headAfterFlush = runCatching { audioTrack?.playbackHeadPosition ?: 0 }.getOrDefault(0)
+            audioTrack?.pause()
+            audioTrack?.flush()
+            val headAfterFlush = audioTrack?.readPlaybackHeadUnsigned(0L)?.toInt() ?: 0
             val headUnsigned = headAfterFlush.toLong() and 0xFFFF_FFFFL
             trackFrameTracker.onTrackFlushed(headAfterFlush, generationCounter.get())
             acousticClockTracker.resetForSeekOrFlush(headUnsigned, System.nanoTime())
@@ -1017,444 +995,494 @@ class TtsLookaheadEngine(
             activePlayWrittenTrackHead = trackFrameTracker.cumulativeWrittenFramesLong
         }
         synchronized(ttsLock) {
-            runCatching { tts?.stop() }.let { }
+            runCatching { bindCoordinator.currentBoundInstanceLocked()?.stop() }.let { }
         }
     }
 
     private fun playFromChunk(startChunkIndex: Int, startByteOffset: Int) {
-        val gen = generationCounter.incrementAndGet()
+        val jobToCancel: Job?
+        val launchedJob: Job
         synchronized(stateLock) {
             val list = chunks
             if (list.isEmpty()) return
+            val gen = generationCounter.incrementAndGet()
             currentChunkIndex = startChunkIndex.coerceIn(0, list.lastIndex)
             currentByteOffset = startByteOffset.coerceAtLeast(0)
             val startChunk = list[currentChunkIndex]
             if (!startChunk.containsSegment(currentSentenceIndex)) {
                 currentSentenceIndex = startChunk.firstSegmentIndex
             }
+            // Enter Buffering(Initial) synchronously BEFORE launching Dispatchers.IO so concurrent
+            // observers (e.g. NanoBlockFilter / updateDocumentSegmentsPreservingPlayback) see active
+            // playback and preserve autoplay even if block 0 drops before IO begins.
+            transitionIfGenLocked(
+                gen = gen,
+                action = PlaybackAction.StartBuffering(BufferingReason.Initial),
+                updateFields = { cur ->
+                    cur.copy(
+                        currentSentenceIndex = currentSentenceIndex,
+                        currentCharOffsetInSentence = 0,
+                        activeWordRange = null,
+                        bufferedAheadMs = bufferModel.unplayedBufferedMs(currentChunkIndex, currentByteOffset),
+                        totalSentences = segments.size,
+                    )
+                },
+            )
+            jobToCancel = activePlaybackJob
+            launchedJob = scope.launch(start = CoroutineStart.LAZY) {
+                runPlaybackLoop(gen)
+            }
+            activePlaybackJob = launchedJob
+        }
+        jobToCancel?.cancel()
+        launchedJob.start()
+    }
+
+    private suspend fun runPlaybackLoop(gen: Long) {
+        val myJob = coroutineContext[Job]
+        var lastPrunedChunkIdx = -1
+        val trackClockJob = scope.launch {
+            while (isActive && generationCounter.get() == gen) {
+                val pollDelayMs = pollAudioClockAndUpdateState(gen) { newPrunedIdx ->
+                    if (newPrunedIdx != lastPrunedChunkIdx) {
+                        lastPrunedChunkIdx = newPrunedIdx
+                        true
+                    } else {
+                        false
+                    }
+                }
+                delay(pollDelayMs)
+            }
         }
 
-        playbackJob = scope.launch {
-            var lastPrunedChunkIdx = -1
-            val trackClockJob = launch {
-                while (isActive && generationCounter.get() == gen) {
-                    val pollDelayMs = pollAudioClockAndUpdateState(gen) { newPrunedIdx ->
-                        if (newPrunedIdx != lastPrunedChunkIdx) {
-                            lastPrunedChunkIdx = newPrunedIdx
-                            true
+        var reachedEndOfDocument = false
+        try {
+            var previousFedChunk: SynthChunk? = null
+            var previousFedChunkKey: ChunkMatchKey? = null
+            var isFirstChunk = true
+            var hasPlayedAudibleChunk = false
+
+            while (coroutineContext.isActive && generationCounter.get() == gen) {
+                val initialDecision = synchronized(stateLock) {
+                    if (!coroutineContext.isActive || generationCounter.get() != gen) {
+                        null
+                    } else {
+                        val list = chunks
+                        val keys = chunkKeys
+                        val idx = if (isFirstChunk) {
+                            currentChunkIndex.coerceIn(0, list.size)
                         } else {
-                            false
+                            NextChunkResolver.resolveNextChunkIndex(
+                                chunks = list,
+                                chunkKeys = keys,
+                                previousFedChunk = previousFedChunk,
+                                previousFedChunkKey = previousFedChunkKey,
+                                currentChunkIndex = currentChunkIndex,
+                            )
+                        }
+                        if (idx >= list.size) {
+                            InitialStepDecision.EndOfDocument
+                        } else {
+                            val resolvedChunk = list[idx]
+                            val offset = if (isFirstChunk) currentByteOffset.coerceAtLeast(0) else 0
+                            val key = keys.getOrNull(idx) ?: ChunkMatchKey(emptyList())
+                            val prev = previousFedChunk
+                            val pauseMs = if (hasPlayedAudibleChunk && prev != null && offset == 0) {
+                                ChunkPostProcessor.computeSyntacticPauseMs(
+                                    prevIsHeading = prev.isHeading,
+                                    prevBlockIndex = prev.blockIndex,
+                                    nextIsHeading = resolvedChunk.isHeading,
+                                    nextBlockIndex = resolvedChunk.blockIndex,
+                                    speechRate = speechRate,
+                                )
+                            } else {
+                                0L
+                            }
+                            if (pauseMs > 0L && prev != null) {
+                                InitialStepDecision.PauseThenReResolve(
+                                    chunk = resolvedChunk,
+                                    chunkKey = key,
+                                    pauseMs = pauseMs,
+                                    prevLastSegmentIndex = prev.lastSegmentIndex,
+                                )
+                            } else {
+                                InitialStepDecision.PlayNow(
+                                    NextChunkResolver.PostPauseStep.PlayChunk(
+                                        chunkIndex = idx,
+                                        chunk = resolvedChunk,
+                                        chunkKey = key,
+                                        offsetInChunk = offset,
+                                        totalSegments = segments.size,
+                                        cachedBuffer = bufferModel.get(idx),
+                                        existingInFlight = inFlightSyntheses[idx]?.takeIf {
+                                            it.gen == gen && it.chunkKey == key
+                                        },
+                                    ),
+                                )
+                            }
                         }
                     }
-                    delay(pollDelayMs)
+                } ?: break
+
+                val stepToPlay = when (initialDecision) {
+                    InitialStepDecision.EndOfDocument -> {
+                        reachedEndOfDocument = true
+                        break
+                    }
+                    is InitialStepDecision.PlayNow -> initialDecision.step
+                    is InitialStepDecision.PauseThenReResolve -> {
+                        val pausedOk = appendAndWriteSilencePause(
+                            gen = gen,
+                            durationMs = initialDecision.pauseMs,
+                            associatedSegmentIndex = initialDecision.prevLastSegmentIndex,
+                            associatedChunkKey = previousFedChunkKey,
+                        )
+                        if (!pausedOk || generationCounter.get() != gen) break
+
+                        var postPauseEndOfDocument = false
+                        val reResolved = synchronized(stateLock) {
+                            if (!coroutineContext.isActive || generationCounter.get() != gen) {
+                                null
+                            } else {
+                                when (
+                                    val postPause = NextChunkResolver.resolvePostPauseStep(
+                                        gen = gen,
+                                        chunks = chunks,
+                                        chunkKeys = chunkKeys,
+                                        pausedChunk = initialDecision.chunk,
+                                        pausedChunkKey = initialDecision.chunkKey,
+                                        isFirstChunk = isFirstChunk,
+                                        currentChunkIndex = currentChunkIndex,
+                                        currentByteOffset = currentByteOffset,
+                                        totalSegments = segments.size,
+                                        bufferModel = bufferModel,
+                                        inFlightSyntheses = inFlightSyntheses,
+                                    )
+                                ) {
+                                    NextChunkResolver.PostPauseStep.EndOfDocument -> {
+                                        postPauseEndOfDocument = true
+                                        null
+                                    }
+                                    is NextChunkResolver.PostPauseStep.PlayChunk -> postPause
+                                }
+                            }
+                        }
+                        if (reResolved == null) {
+                            if (postPauseEndOfDocument) {
+                                reachedEndOfDocument = true
+                            }
+                            break
+                        }
+                        reResolved
+                    }
+                }
+
+                var activeCIdx = stepToPlay.chunkIndex
+                var activeChunk = stepToPlay.chunk
+                var activeKey = stepToPlay.chunkKey
+                var activeOffset = stepToPlay.offsetInChunk
+                var activeTotalSegs = stepToPlay.totalSegments
+                var activeCached = stepToPlay.cachedBuffer
+                var activeInFlight = stepToPlay.existingInFlight
+                var fedChunk = activeChunk
+                var fedChunkKey = activeKey
+                var chunkHandled = false
+                var skipAdvancePrev = false
+                var abortOuter = false
+                var rebindAttempts = 0
+                val maxAwaitHops = synchronized(stateLock) { chunks.size.coerceAtLeast(1) + 1 }
+                var awaitHops = 0
+                val seenInFlights = HashSet<CompletableDeferred<SentenceAudioBuffer?>>()
+
+                while (!chunkHandled && coroutineContext.isActive && generationCounter.get() == gen) {
+                    val cachedNow = activeCached
+                    val inFlightNow = activeInFlight
+                    if (cachedNow != null) {
+                        val writeOutcome = writeBufferedChunkToTrack(
+                            gen = gen,
+                            chunkKey = activeKey,
+                            buffer = cachedNow,
+                            startByteOffset = activeOffset,
+                            totalSegments = activeTotalSegs,
+                            onPlaybackPrimed = {
+                                if (isFirstChunk || !hasPlayedAudibleChunk) {
+                                    ensureLookaheadRunning(gen)
+                                }
+                            },
+                        )
+                        when (writeOutcome) {
+                            BufferedWriteOutcome.Played -> {
+                                hasPlayedAudibleChunk = true
+                                fedChunk = activeChunk
+                                fedChunkKey = activeKey
+                                chunkHandled = true
+                            }
+                            BufferedWriteOutcome.Empty -> {
+                                fedChunk = activeChunk
+                                fedChunkKey = activeKey
+                                chunkHandled = true
+                            }
+                            BufferedWriteOutcome.Failed -> {
+                                abortOuter = true
+                                break
+                            }
+                        }
+                    } else if (inFlightNow != null) {
+                        if (awaitHops >= maxAwaitHops || !seenInFlights.add(inFlightNow.deferred)) {
+                            abortOuter = true
+                            break
+                        }
+                        awaitHops++
+                        if (!hasPlayedAudibleChunk) {
+                            synchronized(stateLock) {
+                                if (generationCounter.get() == gen) {
+                                    currentSentenceIndex = activeChunk.firstSegmentIndex
+                                    _state.value = _state.value.copy(
+                                        currentSentenceIndex = activeChunk.firstSegmentIndex,
+                                        currentCharOffsetInSentence = 0,
+                                        activeWordRange = null,
+                                        bufferedAheadMs = bufferModel.unplayedBufferedMs(activeCIdx, 0),
+                                        totalSentences = activeTotalSegs,
+                                    )
+                                }
+                            }
+                            ensureLookaheadRunning(gen)
+                        } else if (!inFlightNow.deferred.isCompleted) {
+                            transitionIfGen(gen, PlaybackAction.StartBuffering(BufferingReason.MidPlaybackStall))
+                        }
+                        platform.logDebug(TAG, "playback attaching to in-flight lookahead chunk=$activeCIdx gen=$gen")
+                        val awaited = inFlightNow.deferred.await()
+                        if (!coroutineContext.isActive || generationCounter.get() != gen) {
+                            abortOuter = true
+                            break
+                        }
+
+                        var postAwaitEndOfDocument = false
+                        val resolved = synchronized(stateLock) {
+                            if (!coroutineContext.isActive || generationCounter.get() != gen) {
+                                null
+                            } else {
+                                when (
+                                    val postAwait = NextChunkResolver.resolvePostAwaitStep(
+                                        gen = gen,
+                                        chunks = chunks,
+                                        chunkKeys = chunkKeys,
+                                        awaitedChunk = activeChunk,
+                                        awaitedChunkKey = inFlightNow.chunkKey,
+                                        awaitedBuffer = awaited,
+                                        isFirstChunk = isFirstChunk,
+                                        currentChunkIndex = currentChunkIndex,
+                                        currentByteOffset = currentByteOffset,
+                                        totalSegments = segments.size,
+                                        bufferModel = bufferModel,
+                                        inFlightSyntheses = inFlightSyntheses,
+                                    )
+                                ) {
+                                    NextChunkResolver.PostAwaitStep.EndOfDocument -> {
+                                        postAwaitEndOfDocument = true
+                                        null
+                                    }
+                                    is NextChunkResolver.PostAwaitStep.PlayChunk -> postAwait
+                                }
+                            }
+                        }
+                        if (resolved == null) {
+                            if (postAwaitEndOfDocument) {
+                                reachedEndOfDocument = true
+                            }
+                            abortOuter = true
+                            break
+                        }
+
+                        activeCIdx = resolved.chunkIndex
+                        activeChunk = resolved.chunk
+                        activeKey = resolved.chunkKey
+                        activeOffset = resolved.offsetInChunk
+                        activeTotalSegs = resolved.totalSegments
+                        fedChunk = resolved.chunk
+                        fedChunkKey = resolved.chunkKey
+
+                        if (resolved.readyBuffer != null) {
+                            activeCached = resolved.readyBuffer
+                            activeInFlight = null
+                        } else if (resolved.existingInFlight != null) {
+                            if (awaitHops >= maxAwaitHops || resolved.existingInFlight.deferred in seenInFlights) {
+                                abortOuter = true
+                                break
+                            }
+                            activeCached = null
+                            activeInFlight = resolved.existingInFlight
+                        } else {
+                            activeCached = null
+                            activeInFlight = null
+                        }
+                    } else {
+                        if (!activeChunk.spokenText.isBlank()) {
+                            val reason = if (!hasPlayedAudibleChunk) {
+                                BufferingReason.ColdChunk
+                            } else {
+                                BufferingReason.MidPlaybackStall
+                            }
+                            transitionIfGen(gen, PlaybackAction.StartBuffering(reason)) { cur ->
+                                if (!hasPlayedAudibleChunk) {
+                                    currentSentenceIndex = activeChunk.firstSegmentIndex
+                                    cur.copy(
+                                        currentSentenceIndex = activeChunk.firstSegmentIndex,
+                                        currentCharOffsetInSentence = 0,
+                                        activeWordRange = null,
+                                        bufferedAheadMs = bufferModel.unplayedBufferedMs(activeCIdx, 0),
+                                        totalSentences = activeTotalSegs,
+                                    )
+                                } else {
+                                    cur
+                                }
+                            }
+                        }
+                        when (
+                            val outcome = streamAndBufferColdChunk(
+                                gen = gen,
+                                initialChunkIndex = activeCIdx,
+                                chunk = activeChunk,
+                                chunkKey = activeKey,
+                                totalSegments = activeTotalSegs,
+                                onSynthesisEnqueued = { ensureLookaheadRunning(gen) },
+                            )
+                        ) {
+                            is ColdChunkOutcome.Completed -> {
+                                if (outcome.producedAudio) {
+                                    hasPlayedAudibleChunk = true
+                                }
+                                fedChunk = activeChunk
+                                fedChunkKey = activeKey
+                                chunkHandled = true
+                            }
+                            ColdChunkOutcome.DroppedByRemap -> {
+                                fedChunk = activeChunk
+                                fedChunkKey = activeKey
+                                skipAdvancePrev = isFirstChunk
+                                chunkHandled = true
+                            }
+                            ColdChunkOutcome.RebindNeeded -> {
+                                if (rebindAttempts++ < 1 && generationCounter.get() == gen) {
+                                    // Engine binding was invalidated concurrently before submit; retry once via ensureBound.
+                                } else {
+                                    transitionIfGen(
+                                        gen = gen,
+                                        action = PlaybackAction.Fail("TTS synthesis failed (engine invalidated)"),
+                                    )
+                                    abortOuter = true
+                                    break
+                                }
+                            }
+                            is ColdChunkOutcome.AlreadyBuffered -> {
+                                activeCIdx = outcome.chunkIndex
+                                activeChunk = outcome.chunk
+                                activeTotalSegs = outcome.totalSegments
+                                activeCached = outcome.buffer
+                                activeInFlight = null
+                                fedChunk = outcome.chunk
+                                fedChunkKey = activeKey
+                                ensureLookaheadRunning(gen)
+                            }
+                            is ColdChunkOutcome.AlreadyInFlight -> {
+                                if (awaitHops >= maxAwaitHops || outcome.inFlight.deferred in seenInFlights) {
+                                    abortOuter = true
+                                    break
+                                }
+                                activeCIdx = outcome.chunkIndex
+                                activeChunk = outcome.chunk
+                                activeTotalSegs = outcome.totalSegments
+                                activeCached = null
+                                activeInFlight = outcome.inFlight
+                                fedChunk = outcome.chunk
+                                fedChunkKey = activeKey
+                                ensureLookaheadRunning(gen)
+                            }
+                            ColdChunkOutcome.Failed -> {
+                                abortOuter = true
+                                break
+                            }
+                        }
+                    }
+                }
+
+                if (abortOuter || !chunkHandled || generationCounter.get() != gen) break
+
+                if (!skipAdvancePrev) {
+                    previousFedChunk = synchronized(stateLock) {
+                        chunksByKey[fedChunkKey] ?: fedChunk
+                    }
+                    previousFedChunkKey = fedChunkKey
+                    isFirstChunk = false
                 }
             }
 
-            var reachedEndOfDocument = false
-            try {
-                var previousFedChunk: SynthChunk? = null
-                var previousFedChunkKey: ChunkMatchKey? = null
-                var isFirstChunk = true
-
-                while (isActive && generationCounter.get() == gen) {
-                    val initialDecision = synchronized(stateLock) {
-                        if (!isActive || generationCounter.get() != gen) {
-                            null
-                        } else {
-                            val list = chunks
-                            val keys = chunkKeys
-                            val idx = if (isFirstChunk) {
-                                currentChunkIndex.coerceIn(0, list.size)
-                            } else {
-                                NextChunkResolver.resolveNextChunkIndex(
-                                    chunks = list,
-                                    chunkKeys = keys,
-                                    previousFedChunk = previousFedChunk,
-                                    previousFedChunkKey = previousFedChunkKey,
-                                    currentChunkIndex = currentChunkIndex,
-                                )
-                            }
-                            if (idx >= list.size) {
-                                InitialStepDecision.EndOfDocument
-                            } else {
-                                val resolvedChunk = list[idx]
-                                val offset = if (isFirstChunk) currentByteOffset.coerceAtLeast(0) else 0
-                                val key = keys.getOrNull(idx) ?: ChunkMatchKey(emptyList())
-                                val prev = previousFedChunk
-                                val pauseMs = if (prev != null && offset == 0) {
-                                    ChunkPostProcessor.computeSyntacticPauseMs(
-                                        prevIsHeading = prev.isHeading,
-                                        prevBlockIndex = prev.blockIndex,
-                                        nextIsHeading = resolvedChunk.isHeading,
-                                        nextBlockIndex = resolvedChunk.blockIndex,
-                                        speechRate = speechRate,
-                                    )
-                                } else {
-                                    0L
-                                }
-                                if (pauseMs > 0L && prev != null) {
-                                    InitialStepDecision.PauseThenReResolve(
-                                        chunk = resolvedChunk,
-                                        chunkKey = key,
-                                        pauseMs = pauseMs,
-                                        prevLastSegmentIndex = prev.lastSegmentIndex,
-                                    )
-                                } else {
-                                    InitialStepDecision.PlayNow(
-                                        NextChunkResolver.PostPauseStep.PlayChunk(
-                                            chunkIndex = idx,
-                                            chunk = resolvedChunk,
-                                            chunkKey = key,
-                                            offsetInChunk = offset,
-                                            totalSegments = segments.size,
-                                            cachedBuffer = bufferModel.get(idx),
-                                            existingInFlight = inFlightSyntheses[idx]?.takeIf {
-                                                it.gen == gen && it.chunkKey == key
-                                            },
-                                        ),
-                                    )
-                                }
-                            }
-                        }
-                    } ?: break
-
-                    val stepToPlay = when (initialDecision) {
-                        InitialStepDecision.EndOfDocument -> {
-                            reachedEndOfDocument = true
-                            break
-                        }
-                        is InitialStepDecision.PlayNow -> initialDecision.step
-                        is InitialStepDecision.PauseThenReResolve -> {
-                            val pausedOk = appendAndWriteSilencePause(
-                                gen = gen,
-                                durationMs = initialDecision.pauseMs,
-                                associatedSegmentIndex = initialDecision.prevLastSegmentIndex,
-                                associatedChunkKey = previousFedChunkKey,
-                            )
-                            if (!pausedOk || generationCounter.get() != gen) break
-
-                            var postPauseEndOfDocument = false
-                            val reResolved = synchronized(stateLock) {
-                                if (!isActive || generationCounter.get() != gen) {
-                                    null
-                                } else {
-                                    when (
-                                        val postPause = NextChunkResolver.resolvePostPauseStep(
-                                            gen = gen,
-                                            chunks = chunks,
-                                            chunkKeys = chunkKeys,
-                                            pausedChunk = initialDecision.chunk,
-                                            pausedChunkKey = initialDecision.chunkKey,
-                                            isFirstChunk = isFirstChunk,
-                                            currentChunkIndex = currentChunkIndex,
-                                            currentByteOffset = currentByteOffset,
-                                            totalSegments = segments.size,
-                                            bufferModel = bufferModel,
-                                            inFlightSyntheses = inFlightSyntheses,
-                                        )
-                                    ) {
-                                        NextChunkResolver.PostPauseStep.EndOfDocument -> {
-                                            postPauseEndOfDocument = true
-                                            null
-                                        }
-                                        is NextChunkResolver.PostPauseStep.PlayChunk -> postPause
-                                    }
-                                }
-                            }
-                            if (reResolved == null) {
-                                if (postPauseEndOfDocument) {
-                                    reachedEndOfDocument = true
-                                }
-                                break
-                            }
-                            reResolved
-                        }
-                    }
-
-                    var activeCIdx = stepToPlay.chunkIndex
-                    var activeChunk = stepToPlay.chunk
-                    var activeKey = stepToPlay.chunkKey
-                    var activeOffset = stepToPlay.offsetInChunk
-                    var activeTotalSegs = stepToPlay.totalSegments
-                    var activeCached = stepToPlay.cachedBuffer
-                    var activeInFlight = stepToPlay.existingInFlight
-                    var fedChunk = activeChunk
-                    var fedChunkKey = activeKey
-                    var chunkHandled = false
-                    var skipAdvancePrev = false
-                    var abortOuter = false
-                    val maxAwaitHops = synchronized(stateLock) { chunks.size.coerceAtLeast(1) + 1 }
-                    var awaitHops = 0
-                    val seenInFlights = HashSet<CompletableDeferred<SentenceAudioBuffer?>>()
-
-                    while (!chunkHandled && isActive && generationCounter.get() == gen) {
-                        val cachedNow = activeCached
-                        val inFlightNow = activeInFlight
-                        if (cachedNow != null) {
-                            if (isFirstChunk) {
-                                val frame = activeOffset / cachedNow.bytesPerFrame.coerceAtLeast(1)
-                                val pos = activeChunk.resolvePlaybackPosition(
-                                    cachedNow.wordMarkers,
-                                    frame,
-                                    cachedNow.totalFrames,
-                                )
-                                updateStateIfGen(gen) { cur ->
-                                    currentSentenceIndex = pos.segmentIndex
-                                    cur.copy(
-                                        isPlaying = true,
-                                        isBuffering = false,
-                                        currentSentenceIndex = pos.segmentIndex,
-                                        currentCharOffsetInSentence = pos.charOffsetInSentence,
-                                        activeWordRange = pos.activeWordRange,
-                                        bufferedAheadMs = bufferModel.unplayedBufferedMs(activeCIdx, activeOffset),
-                                        totalSentences = activeTotalSegs,
-                                        statusError = null,
-                                    )
-                                }
-                                ensureLookaheadRunning(gen)
-                            }
-                            val completed = writeBufferedChunkToTrack(gen, activeKey, cachedNow, activeOffset)
-                            if (!completed || generationCounter.get() != gen) {
-                                abortOuter = true
-                                break
-                            }
-                            fedChunk = activeChunk
-                            fedChunkKey = activeKey
-                            chunkHandled = true
-                        } else if (inFlightNow != null) {
-                            if (awaitHops >= maxAwaitHops || !seenInFlights.add(inFlightNow.deferred)) {
-                                abortOuter = true
-                                break
-                            }
-                            awaitHops++
-                            if (isFirstChunk) {
-                                updateStateIfGen(gen) { cur ->
-                                    currentSentenceIndex = activeChunk.firstSegmentIndex
-                                    cur.copy(
-                                        isPlaying = true,
-                                        isBuffering = true,
-                                        currentSentenceIndex = activeChunk.firstSegmentIndex,
-                                        currentCharOffsetInSentence = 0,
-                                        activeWordRange = null,
-                                        bufferedAheadMs = bufferModel.unplayedBufferedMs(activeCIdx, 0),
-                                        totalSentences = activeTotalSegs,
-                                        statusError = null,
-                                    )
-                                }
-                                ensureLookaheadRunning(gen)
-                            }
-                            Log.d(TAG, "playback attaching to in-flight lookahead chunk=$activeCIdx gen=$gen")
-                            val awaited = inFlightNow.deferred.await()
-                            if (!isActive || generationCounter.get() != gen) {
-                                abortOuter = true
-                                break
-                            }
-
-                            var postAwaitEndOfDocument = false
-                            val resolved = synchronized(stateLock) {
-                                if (!isActive || generationCounter.get() != gen) {
-                                    null
-                                } else {
-                                    when (
-                                        val postAwait = NextChunkResolver.resolvePostAwaitStep(
-                                            gen = gen,
-                                            chunks = chunks,
-                                            chunkKeys = chunkKeys,
-                                            awaitedChunk = activeChunk,
-                                            awaitedChunkKey = inFlightNow.chunkKey,
-                                            awaitedBuffer = awaited,
-                                            isFirstChunk = isFirstChunk,
-                                            currentChunkIndex = currentChunkIndex,
-                                            currentByteOffset = currentByteOffset,
-                                            totalSegments = segments.size,
-                                            bufferModel = bufferModel,
-                                            inFlightSyntheses = inFlightSyntheses,
-                                        )
-                                    ) {
-                                        NextChunkResolver.PostAwaitStep.EndOfDocument -> {
-                                            postAwaitEndOfDocument = true
-                                            null
-                                        }
-                                        is NextChunkResolver.PostAwaitStep.PlayChunk -> postAwait
-                                    }
-                                }
-                            }
-                            if (resolved == null) {
-                                if (postAwaitEndOfDocument) {
-                                    reachedEndOfDocument = true
-                                }
-                                abortOuter = true
-                                break
-                            }
-
-                            activeCIdx = resolved.chunkIndex
-                            activeChunk = resolved.chunk
-                            activeKey = resolved.chunkKey
-                            activeOffset = resolved.offsetInChunk
-                            activeTotalSegs = resolved.totalSegments
-                            fedChunk = resolved.chunk
-                            fedChunkKey = resolved.chunkKey
-
-                            if (resolved.readyBuffer != null) {
-                                activeCached = resolved.readyBuffer
-                                activeInFlight = null
-                            } else if (resolved.existingInFlight != null) {
-                                if (awaitHops >= maxAwaitHops || resolved.existingInFlight.deferred in seenInFlights) {
-                                    abortOuter = true
-                                    break
-                                }
-                                activeCached = null
-                                activeInFlight = resolved.existingInFlight
-                            } else {
-                                activeCached = null
-                                activeInFlight = null
-                            }
-                        } else {
-                            if (isFirstChunk) {
-                                updateStateIfGen(gen) { cur ->
-                                    currentSentenceIndex = activeChunk.firstSegmentIndex
-                                    cur.copy(
-                                        isPlaying = true,
-                                        isBuffering = true,
-                                        currentSentenceIndex = activeChunk.firstSegmentIndex,
-                                        currentCharOffsetInSentence = 0,
-                                        activeWordRange = null,
-                                        bufferedAheadMs = bufferModel.unplayedBufferedMs(activeCIdx, 0),
-                                        totalSentences = activeTotalSegs,
-                                        statusError = null,
-                                    )
-                                }
-                            }
-                            when (
-                                val outcome = streamAndBufferColdChunk(
-                                    gen = gen,
-                                    initialChunkIndex = activeCIdx,
-                                    chunk = activeChunk,
-                                    chunkKey = activeKey,
-                                    updateUiBuffering = isFirstChunk,
-                                    onSynthesisEnqueued = { ensureLookaheadRunning(gen) },
-                                )
-                            ) {
-                                ColdChunkOutcome.Completed -> {
-                                    fedChunk = activeChunk
-                                    fedChunkKey = activeKey
-                                    chunkHandled = true
-                                }
-                                ColdChunkOutcome.DroppedByRemap -> {
-                                    fedChunk = activeChunk
-                                    fedChunkKey = activeKey
-                                    skipAdvancePrev = isFirstChunk
-                                    chunkHandled = true
-                                }
-                                is ColdChunkOutcome.AlreadyBuffered -> {
-                                    activeCIdx = outcome.chunkIndex
-                                    activeChunk = outcome.chunk
-                                    activeTotalSegs = outcome.totalSegments
-                                    activeCached = outcome.buffer
-                                    activeInFlight = null
-                                    fedChunk = outcome.chunk
-                                    fedChunkKey = activeKey
-                                    ensureLookaheadRunning(gen)
-                                }
-                                is ColdChunkOutcome.AlreadyInFlight -> {
-                                    if (awaitHops >= maxAwaitHops || outcome.inFlight.deferred in seenInFlights) {
-                                        abortOuter = true
-                                        break
-                                    }
-                                    activeCIdx = outcome.chunkIndex
-                                    activeChunk = outcome.chunk
-                                    activeTotalSegs = outcome.totalSegments
-                                    activeCached = null
-                                    activeInFlight = outcome.inFlight
-                                    fedChunk = outcome.chunk
-                                    fedChunkKey = activeKey
-                                    ensureLookaheadRunning(gen)
-                                }
-                                ColdChunkOutcome.Failed -> {
-                                    abortOuter = true
-                                    break
-                                }
-                            }
-                        }
-                    }
-
-                    if (abortOuter || !chunkHandled || generationCounter.get() != gen) break
-
-                    if (!skipAdvancePrev) {
-                        previousFedChunk = synchronized(stateLock) {
-                            chunksByKey[fedChunkKey] ?: fedChunk
-                        }
-                        previousFedChunkKey = fedChunkKey
-                        isFirstChunk = false
-                    }
+            if (reachedEndOfDocument && generationCounter.get() == gen) {
+                val (expectedEndHead, srAtEnd) = synchronized(audioTrackLock) {
+                    trackFrameTracker.cumulativeWrittenFramesLong to trackSampleRate
                 }
-
-                if (reachedEndOfDocument && generationCounter.get() == gen) {
-                    val (expectedEndHead, srAtEnd) = synchronized(audioTrackLock) {
-                        trackFrameTracker.cumulativeWrittenFramesLong to trackSampleRate
-                    }
-                    drainAndReleaseAudioTrack(
-                        gen = gen,
-                        expectedEndFrames = expectedEndHead,
-                        sampleRateHz = srAtEnd,
-                        onBeforeRelease = {
-                            trackClockJob.cancelAndJoin()
-                            if (generationCounter.get() == gen) {
-                                pollAudioClockAndUpdateState(gen) { newPrunedIdx ->
-                                    if (newPrunedIdx != lastPrunedChunkIdx) {
-                                        lastPrunedChunkIdx = newPrunedIdx
-                                        true
-                                    } else {
-                                        false
-                                    }
+                drainAndReleaseAudioTrack(
+                    gen = gen,
+                    expectedEndFrames = expectedEndHead,
+                    sampleRateHz = srAtEnd,
+                    onBeforeRelease = {
+                        trackClockJob.cancelAndJoin()
+                        if (generationCounter.get() == gen) {
+                            pollAudioClockAndUpdateState(gen) { newPrunedIdx ->
+                                if (newPrunedIdx != lastPrunedChunkIdx) {
+                                    lastPrunedChunkIdx = newPrunedIdx
+                                    true
+                                } else {
+                                    false
                                 }
                             }
-                        },
-                    )
-                    if (generationCounter.get() == gen) {
-                        synchronized(audioTrackLock) {
-                            if (generationCounter.get() == gen) {
-                                audioTimeline.clear()
-                                acousticClockTracker.resetForSeekOrFlush(0L, System.nanoTime())
-                            }
                         }
-                        synchronized(stateLock) {
-                            if (generationCounter.get() == gen) {
-                                currentChunkIndex = 0
-                                currentSentenceIndex = 0
-                                currentByteOffset = 0
-                                isPausedFlag = false
-                                _state.update { cur ->
-                                    if (generationCounter.get() != gen) cur
-                                    else cur.copy(
-                                        isPlaying = false,
-                                        isBuffering = false,
+                    },
+                )
+                if (generationCounter.get() == gen) {
+                    synchronized(audioTrackLock) {
+                        if (generationCounter.get() == gen) {
+                            audioTimeline.clear()
+                            acousticClockTracker.resetForSeekOrFlush(0L, System.nanoTime())
+                        }
+                    }
+                    synchronized(stateLock) {
+                        if (generationCounter.get() == gen && activePlaybackJob === myJob) {
+                            currentChunkIndex = 0
+                            currentSentenceIndex = 0
+                            currentByteOffset = 0
+                            val token = completionCounter.incrementAndGet()
+                            transitionIfGenLocked(
+                                gen = gen,
+                                action = PlaybackAction.Complete(token),
+                                updateFields = { cur ->
+                                    cur.copy(
                                         currentSentenceIndex = 0,
                                         currentCharOffsetInSentence = 0,
                                         activeWordRange = null,
                                         bufferedAheadMs = 0L,
-                                        completionToken = cur.completionToken + 1L,
                                     )
-                                }
-                            }
+                                },
+                            )
                         }
                     }
                 }
-            } finally {
-                trackClockJob.cancel()
-                if (!reachedEndOfDocument && generationCounter.get() == gen) {
-                    synchronized(stateLock) {
-                        if (generationCounter.get() == gen) {
-                            _state.update { cur ->
-                                if (generationCounter.get() != gen || !cur.isPlaying) cur
-                                else cur.copy(
-                                    isPlaying = false,
-                                    isBuffering = false,
-                                    statusError = cur.statusError ?: "Audio playback stopped unexpectedly",
-                                )
-                            }
-                        }
-                    }
+            }
+        } finally {
+            trackClockJob.cancel()
+            lookaheadController.cancelIfGen(gen)?.cancel()
+            synchronized(stateLock) {
+                if (generationCounter.get() == gen &&
+                    activePlaybackJob === myJob &&
+                    _state.value.phase.isActive
+                ) {
+                    transitionIfGenLocked(
+                        gen = gen,
+                        action = PlaybackAction.Fail("Audio playback stopped unexpectedly"),
+                    )
+                }
+                if (activePlaybackJob === myJob) {
+                    activePlaybackJob = null
                 }
             }
         }
@@ -1470,21 +1498,21 @@ class TtsLookaheadEngine(
         synchronized(audioTrackLock) {
             val track = audioTrack
             if (track != null &&
-                track.state == AudioTrack.STATE_INITIALIZED &&
-                (track.playState == AudioTrack.PLAYSTATE_PLAYING || drainingGeneration == gen) &&
+                track.isInitialized &&
+                (track.isPlaying || drainingGeneration == gen) &&
                 generationCounter.get() == gen
             ) {
-                val rawHead = readPlaybackHeadUnsigned(track, 0L)
+                val rawHead = track.readPlaybackHeadUnsigned(0L)
                 val totalWritten = trackFrameTracker.cumulativeWrittenFramesLong
-                val routedType = runCatching { track.routedDevice?.type ?: 0 }.getOrDefault(0)
+                val routedType = track.readRoutedDeviceType()
                 val deviceType = if (routedType != 0) {
                     lastRoutedDeviceType = routedType
                     routedType
                 } else {
                     lastRoutedDeviceType
                 }
-                val ts = AudioTimestamp()
-                val hasTs = runCatching { track.getTimestamp(ts) }.getOrDefault(false)
+                val ts = AudioTimestampSample()
+                val hasTs = track.readTimestamp(ts)
                 sampledAcousticFrame = acousticClockTracker.update(
                     rawPlaybackHead = rawHead,
                     totalWrittenFrames = totalWritten,
@@ -1504,7 +1532,8 @@ class TtsLookaheadEngine(
                 ?: audioTimeline.lastEntry()?.takeIf { acousticFrame >= it.trackEndFrame }
             if (entry != null) {
                 synchronized(stateLock) {
-                    if (generationCounter.get() != gen) return pollDelayMs
+                    val cur = _state.value
+                    if (generationCounter.get() != gen || !cur.isActive) return pollDelayMs
                     when (entry) {
                         is AudioTimelineEntry.SpeechEntry -> {
                             val liveChunk = chunksByKey[entry.chunkKey] ?: return pollDelayMs
@@ -1528,15 +1557,12 @@ class TtsLookaheadEngine(
                             if (shouldPruneChunk(liveChunk.chunkIndex)) {
                                 bufferModel.pruneOutsideRetainedWindow(liveChunk.chunkIndex)
                             }
-                            _state.update { cur ->
-                                if (generationCounter.get() != gen) cur
-                                else cur.copy(
-                                    currentSentenceIndex = pos.segmentIndex,
-                                    currentCharOffsetInSentence = pos.charOffsetInSentence,
-                                    activeWordRange = pos.activeWordRange,
-                                    bufferedAheadMs = bufferModel.unplayedBufferedMs(liveChunk.chunkIndex, bytePos),
-                                )
-                            }
+                            _state.value = cur.copy(
+                                currentSentenceIndex = pos.segmentIndex,
+                                currentCharOffsetInSentence = pos.charOffsetInSentence,
+                                activeWordRange = pos.activeWordRange,
+                                bufferedAheadMs = bufferModel.unplayedBufferedMs(liveChunk.chunkIndex, bytePos),
+                            )
                             pollDelayMs = WavAudioUtils.nextMarkerPollDelayMs(
                                 markers = markers,
                                 currentFrame = frameInChunk,
@@ -1556,19 +1582,16 @@ class TtsLookaheadEngine(
                                 }
                             }
                             currentSentenceIndex = trailingSeg
-                            _state.update { cur ->
-                                if (generationCounter.get() != gen) cur
-                                else cur.copy(
-                                    currentSentenceIndex = trailingSeg,
-                                    currentCharOffsetInSentence = if (cur.currentSentenceIndex == trailingSeg) {
-                                        cur.currentCharOffsetInSentence
-                                    } else {
-                                        0
-                                    },
-                                    activeWordRange = null,
-                                    bufferedAheadMs = bufferModel.unplayedBufferedMs(currentChunkIndex, currentByteOffset),
-                                )
-                            }
+                            _state.value = cur.copy(
+                                currentSentenceIndex = trailingSeg,
+                                currentCharOffsetInSentence = if (cur.currentSentenceIndex == trailingSeg) {
+                                    cur.currentCharOffsetInSentence
+                                } else {
+                                    0
+                                },
+                                activeWordRange = null,
+                                bufferedAheadMs = bufferModel.unplayedBufferedMs(currentChunkIndex, currentByteOffset),
+                            )
                             val remainingSilenceFrames = (entry.trackEndFrame - acousticFrame).coerceAtLeast(0L)
                             val remainingMs = (remainingSilenceFrames * 1_000L) / sampledTrackSampleRate.toLong()
                             pollDelayMs = remainingMs.coerceIn(8L, 16L)
@@ -1591,20 +1614,31 @@ class TtsLookaheadEngine(
         ) : InitialStepDecision
     }
 
-    private inline fun updateStateIfGen(
-        gen: Long,
-        crossinline transform: (PlaybackEngineState) -> PlaybackEngineState,
-    ) {
-        synchronized(stateLock) {
-            if (generationCounter.get() != gen) return
-            _state.update { cur ->
-                if (generationCounter.get() != gen) cur else transform(cur)
-            }
-        }
+    private fun transitionLocked(
+        action: PlaybackAction,
+        updateFields: (PlaybackEngineState) -> PlaybackEngineState = { it },
+    ): Boolean {
+        val cur = _state.value
+        val nextPhase = PlaybackStateReducer.reduce(cur.phase, action) ?: return false
+        _state.value = updateFields(cur.copy(phase = nextPhase))
+        return true
     }
 
-    private fun readPlaybackHeadUnsigned(track: AudioTrack, fallback: Long): Long {
-        return runCatching { track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL }.getOrDefault(fallback)
+    private fun transitionIfGenLocked(
+        gen: Long,
+        action: PlaybackAction,
+        updateFields: (PlaybackEngineState) -> PlaybackEngineState = { it },
+    ): Boolean {
+        if (generationCounter.get() != gen) return false
+        return transitionLocked(action, updateFields)
+    }
+
+    private inline fun transitionIfGen(
+        gen: Long,
+        action: PlaybackAction,
+        crossinline updateFields: (PlaybackEngineState) -> PlaybackEngineState = { it },
+    ): Boolean = synchronized(stateLock) {
+        transitionIfGenLocked(gen, action) { updateFields(it) }
     }
 
     private suspend fun appendAndWriteSilencePause(
@@ -1612,11 +1646,11 @@ class TtsLookaheadEngine(
         durationMs: Long,
         associatedSegmentIndex: Int,
         associatedChunkKey: ChunkMatchKey?,
-    ): Boolean = withContext(Dispatchers.IO) {
+    ): Boolean = withContext(platform.ioDispatcher) {
         val (track, sr, enc, ch) = synchronized(audioTrackLock) {
             Quad(audioTrack, trackSampleRate, trackEncoding, trackChannels)
         }
-        if (track == null || track.state != AudioTrack.STATE_INITIALIZED || sr <= 0) {
+        if (track == null || !track.isInitialized || sr <= 0) {
             delay(durationMs)
             return@withContext generationCounter.get() == gen
         }
@@ -1631,7 +1665,7 @@ class TtsLookaheadEngine(
         val bpf = WavAudioUtils.bytesPerFrame(enc, ch).coerceAtLeast(1)
         val silenceFrames = (silence.size / bpf).toLong()
         synchronized(audioTrackLock) {
-            if (!isActive ||
+            if (!coroutineContext.isActive ||
                 generationCounter.get() != gen ||
                 audioTrack !== track ||
                 !trackFrameTracker.activateGeneration(gen)
@@ -1647,24 +1681,22 @@ class TtsLookaheadEngine(
                     trackEndFrame = startFrame + silenceFrames,
                 ),
             )
-            if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                track.play()
+            if (!track.isPlaying && !track.play()) {
+                return@withContext false
             }
         }
 
         val chunkSize = ((sr / 25) * bpf).coerceAtLeast(bpf)
         var offset = 0
         while (offset < silence.size) {
-            if (!isActive || generationCounter.get() != gen) return@withContext false
+            if (!coroutineContext.isActive || generationCounter.get() != gen) return@withContext false
             val rawLen = minOf(chunkSize, silence.size - offset)
             val len = WavAudioUtils.alignedByteLength(rawLen, bpf)
             if (len <= 0) break
-            val wrote = runCatching {
-                track.write(silence, offset, len, AudioTrack.WRITE_BLOCKING)
-            }.getOrDefault(-1)
+            val wrote = track.writeBlocking(silence, offset, len)
             if (wrote <= 0) return@withContext false
             synchronized(audioTrackLock) {
-                if (!isActive || generationCounter.get() != gen || audioTrack !== track) {
+                if (!coroutineContext.isActive || generationCounter.get() != gen || audioTrack !== track) {
                     return@withContext false
                 }
                 val newHead = trackFrameTracker.onFramesWrittenIfGeneration(wrote / bpf, gen)
@@ -1761,7 +1793,7 @@ class TtsLookaheadEngine(
                                 delay(250L)
                                 continue
                             }
-                            Log.d(
+                            platform.logDebug(
                                 TAG,
                                 "lookahead prefetch start chunk=${target.chunkIndex} segs=${target.chunk.segmentRange} " +
                                     "currentChunk=$currentChunkIndex gen=$gen",
@@ -1784,10 +1816,16 @@ class TtsLookaheadEngine(
                                 )
                             }
                             if (result != null && generationCounter.get() == gen) {
-                                updateStateIfGen(gen) { cur ->
-                                    cur.copy(
-                                        bufferedAheadMs = bufferModel.unplayedBufferedMs(currentChunkIndex, currentByteOffset),
-                                    )
+                                synchronized(stateLock) {
+                                    val cur = _state.value
+                                    if (generationCounter.get() == gen && cur.isActive) {
+                                        _state.value = cur.copy(
+                                            bufferedAheadMs = bufferModel.unplayedBufferedMs(
+                                                currentChunkIndex,
+                                                currentByteOffset,
+                                            ),
+                                        )
+                                    }
                                 }
                             } else if (generationCounter.get() == gen) {
                                 delay(250L)
@@ -1806,31 +1844,33 @@ class TtsLookaheadEngine(
         chunkKey: ChunkMatchKey,
         buffer: SentenceAudioBuffer,
         startByteOffset: Int,
-    ): Boolean = withContext(Dispatchers.IO) {
-        if (buffer.pcmData.isEmpty()) return@withContext true
-        val track = obtainAudioTrack(gen, buffer.sampleRateHz, buffer.audioEncoding, buffer.channelCount)
-            ?: return@withContext false
-
+        totalSegments: Int,
+        onPlaybackPrimed: (() -> Unit)? = null,
+    ): BufferedWriteOutcome = withContext(platform.ioDispatcher) {
+        if (buffer.pcmData.isEmpty()) return@withContext BufferedWriteOutcome.Empty
         val bytesPerFrame = buffer.bytesPerFrame.coerceAtLeast(1)
         val alignedEndBytes = WavAudioUtils.alignedByteLength(buffer.pcmData.size, bytesPerFrame)
-        if (alignedEndBytes <= 0) return@withContext true
+        if (alignedEndBytes <= 0) return@withContext BufferedWriteOutcome.Empty
 
         val alignedStart = ((startByteOffset.coerceIn(0, alignedEndBytes)) / bytesPerFrame) * bytesPerFrame
         val startFrameInChunk = alignedStart / bytesPerFrame
         val chunkFrames = alignedEndBytes / bytesPerFrame
         val framesToWrite = (chunkFrames - startFrameInChunk).coerceAtLeast(0)
-        if (framesToWrite <= 0) return@withContext true
+        if (framesToWrite <= 0) return@withContext BufferedWriteOutcome.Empty
+
+        val track = obtainAudioTrack(gen, buffer.sampleRateHz, buffer.audioEncoding, buffer.channelCount)
+            ?: return@withContext BufferedWriteOutcome.Failed
 
         val liveChunk = synchronized(stateLock) { chunksByKey[chunkKey] }
         val startSegmentIndex = liveChunk?.firstSegmentIndex ?: 0
 
         synchronized(audioTrackLock) {
-            if (!isActive || generationCounter.get() != gen || audioTrack !== track) {
-                return@withContext false
+            if (!coroutineContext.isActive || generationCounter.get() != gen || audioTrack !== track) {
+                return@withContext BufferedWriteOutcome.Failed
             }
-            val rawHeadNow = runCatching { track.playbackHeadPosition }.getOrDefault(0)
+            val rawHeadNow = track.readPlaybackHeadUnsigned(0L).toInt()
             val entryStartFrame = trackFrameTracker.resolveBaseHeadIfGeneration(rawHeadNow, gen)
-                ?: return@withContext false
+                ?: return@withContext BufferedWriteOutcome.Failed
             audioTimeline.appendSpeech(
                 AudioTimelineEntry.SpeechEntry(
                     chunkKey = chunkKey,
@@ -1846,38 +1886,69 @@ class TtsLookaheadEngine(
                 ),
             )
             activePlayWrittenTrackHead = entryStartFrame
-            if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                runCatching { track.play() }.onFailure { return@withContext false }
+            if (!track.isPlaying && !track.play()) {
+                return@withContext BufferedWriteOutcome.Failed
             }
         }
+
+        // Track is primed & started: transition Buffering -> Playing before entering blocking writes.
+        synchronized(stateLock) {
+            if (generationCounter.get() != gen) return@withContext BufferedWriteOutcome.Failed
+            val resolvedChunk = chunksByKey[chunkKey] ?: liveChunk
+            val pos = resolvedChunk?.resolvePlaybackPosition(
+                buffer.wordMarkers,
+                startFrameInChunk,
+                buffer.totalFrames,
+            )
+            if (pos != null) {
+                currentSentenceIndex = pos.segmentIndex
+            }
+            val chunkIdxForBuffer = resolvedChunk?.chunkIndex ?: currentChunkIndex
+            transitionIfGenLocked(
+                gen = gen,
+                action = PlaybackAction.AudioReady,
+                updateFields = { cur ->
+                    cur.copy(
+                        currentSentenceIndex = pos?.segmentIndex ?: cur.currentSentenceIndex,
+                        currentCharOffsetInSentence = pos?.charOffsetInSentence ?: cur.currentCharOffsetInSentence,
+                        activeWordRange = pos?.activeWordRange ?: cur.activeWordRange,
+                        bufferedAheadMs = bufferModel.unplayedBufferedMs(chunkIdxForBuffer, alignedStart),
+                        totalSentences = totalSegments,
+                    )
+                },
+            )
+        }
+        onPlaybackPrimed?.invoke()
 
         var writeOffset = alignedStart
         val chunkSize = ((buffer.sampleRateHz / 25) * bytesPerFrame).coerceAtLeast(bytesPerFrame)
         while (writeOffset < alignedEndBytes) {
-            if (!isActive || generationCounter.get() != gen) {
-                return@withContext false
+            if (!coroutineContext.isActive || generationCounter.get() != gen) {
+                return@withContext BufferedWriteOutcome.Failed
             }
             val rawLen = minOf(chunkSize, alignedEndBytes - writeOffset)
             val len = WavAudioUtils.alignedByteLength(rawLen, bytesPerFrame)
             if (len <= 0) break
-            val written = runCatching {
-                track.write(buffer.pcmData, writeOffset, len, AudioTrack.WRITE_BLOCKING)
-            }.getOrDefault(-1)
+            val written = track.writeBlocking(buffer.pcmData, writeOffset, len)
             if (written <= 0) {
-                return@withContext false
+                return@withContext BufferedWriteOutcome.Failed
             }
             val writtenFramesDelta = written / bytesPerFrame
             synchronized(audioTrackLock) {
-                if (!isActive || generationCounter.get() != gen || audioTrack !== track) {
-                    return@withContext false
+                if (!coroutineContext.isActive || generationCounter.get() != gen || audioTrack !== track) {
+                    return@withContext BufferedWriteOutcome.Failed
                 }
                 val newHead = trackFrameTracker.onFramesWrittenIfGeneration(writtenFramesDelta, gen)
-                    ?: return@withContext false
+                    ?: return@withContext BufferedWriteOutcome.Failed
                 activePlayWrittenTrackHead = newHead
             }
             writeOffset += written
         }
-        return@withContext generationCounter.get() == gen
+        return@withContext if (generationCounter.get() == gen) {
+            BufferedWriteOutcome.Played
+        } else {
+            BufferedWriteOutcome.Failed
+        }
     }
 
     private suspend fun streamAndBufferColdChunk(
@@ -1885,9 +1956,9 @@ class TtsLookaheadEngine(
         initialChunkIndex: Int,
         chunk: SynthChunk,
         chunkKey: ChunkMatchKey,
-        updateUiBuffering: Boolean,
+        totalSegments: Int,
         onSynthesisEnqueued: () -> Unit,
-    ): ColdChunkOutcome = withContext(Dispatchers.IO) {
+    ): ColdChunkOutcome = withContext(platform.ioDispatcher) {
         if (chunk.spokenText.isBlank()) {
             val emptyBuf = SentenceAudioBuffer(
                 sentenceIndex = initialChunkIndex,
@@ -1904,32 +1975,28 @@ class TtsLookaheadEngine(
                     val resolvedIdx = resolveChunkIndexLocked(chunkKey)
                     if (resolvedIdx != null) {
                         bufferModel.put(emptyBuf.withSentenceIndex(resolvedIdx))
-                        ColdChunkOutcome.Completed
+                        ColdChunkOutcome.Completed(producedAudio = false)
                     } else {
                         ColdChunkOutcome.DroppedByRemap
                     }
                 }
             }
-            if (blankOutcome == ColdChunkOutcome.Completed) {
+            if (blankOutcome is ColdChunkOutcome.Completed) {
                 onSynthesisEnqueued()
             }
             return@withContext blankOutcome
         }
 
-        val engine = ensureTtsBound() ?: run {
-            updateStateIfGen(gen) { cur ->
-                cur.copy(
-                    isPlaying = false,
-                    isBuffering = false,
-                    statusError = "Unable to bind selected TTS engine",
-                )
-            }
+        val bindResult = bindCoordinator.ensureBound(enginePackage) ?: run {
+            transitionIfGen(
+                gen = gen,
+                action = PlaybackAction.Fail("Unable to bind selected TTS engine"),
+            )
             return@withContext ColdChunkOutcome.Failed
         }
+        val engine = bindResult.instance
 
-        val tempFile = runCatching {
-            File.createTempFile("ttsreader_", ".wav", context.cacheDir)
-        }.getOrNull() ?: return@withContext ColdChunkOutcome.Failed
+        val tempFile = platform.createTempWavFile("ttsreader_") ?: return@withContext ColdChunkOutcome.Failed
 
         val utteranceId = UUID.randomUUID().toString()
         val utterance = ActiveUtterance(spokenText = chunk.spokenText, isLookahead = false)
@@ -2033,6 +2100,16 @@ class TtsLookaheadEngine(
         var streamedLiveFrames = 0
         var streamedPcmBytes = 0L
         var completedBuffer: SentenceAudioBuffer? = null
+        var deferLookaheadUntilBegin = false
+
+        fun triggerDeferredLookaheadIfNeeded() {
+            if (deferLookaheadUntilBegin) {
+                deferLookaheadUntilBegin = false
+                if (generationCounter.get() == gen && !utterance.cancelled.get()) {
+                    onSynthesisEnqueued()
+                }
+            }
+        }
 
         suspend fun openAndPrimeTrack(sr: Int, enc: Int, ch: Int): LiveTrackState? {
             sampleRate = sr
@@ -2052,12 +2129,12 @@ class TtsLookaheadEngine(
             val created = obtainAudioTrack(gen, sr, enc, ch) ?: return null
             val baseHead = synchronized(audioTrackLock) {
                 if (generationCounter.get() != gen || audioTrack !== created) return null
-                val rawHeadNow = runCatching { created.playbackHeadPosition }.getOrDefault(0)
+                val rawHeadNow = created.readPlaybackHeadUnsigned(0L).toInt()
                 val resolvedHead = trackFrameTracker.resolveBaseHeadIfGeneration(rawHeadNow, gen)
                     ?: return null
                 activePlayWrittenTrackHead = resolvedHead
-                if (created.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                    runCatching { created.play() }.onFailure { return null }
+                if (!created.isPlaying && !created.play()) {
+                    return null
                 }
                 resolvedHead
             }
@@ -2070,9 +2147,6 @@ class TtsLookaheadEngine(
                 streamingSession = session,
             )
             liveTrackState.set(published)
-            if (updateUiBuffering) {
-                updateStateIfGen(gen) { cur -> cur.copy(isBuffering = false) }
-            }
             return published
         }
 
@@ -2129,7 +2203,7 @@ class TtsLookaheadEngine(
                 ensureStreamingTimelineAppended(live)
                 val wrote = writeSliceToTrack(live.track, slice, sOff, sLen, gen)
                 if (wrote <= 0) return@drainAligned false
-                synchronized(audioTrackLock) {
+                val becameAudible = synchronized(audioTrackLock) {
                     if (generationCounter.get() != gen || audioTrack !== live.track) {
                         return@drainAligned false
                     }
@@ -2138,7 +2212,10 @@ class TtsLookaheadEngine(
                         ?: return@drainAligned false
                     streamedLiveFrames += wroteFrames
                     activePlayWrittenTrackHead = newHead
-                    wroteLiveAudio.set(true)
+                    wroteLiveAudio.compareAndSet(false, true)
+                }
+                if (becameAudible) {
+                    transitionIfGen(gen, PlaybackAction.AudioReady)
                 }
                 wrote == sLen
             }
@@ -2158,34 +2235,54 @@ class TtsLookaheadEngine(
         }
 
         try {
-            val enqueueStatus = submitSynthesizeToFile(
-                engine = engine,
-                text = liveChunk.spokenText,
-                outFile = tempFile,
-                utteranceId = utteranceId,
-                expectedGen = gen,
-                utterance = utterance,
-            )
-            if (enqueueStatus != TextToSpeech.SUCCESS) {
-                if (generationCounter.get() == gen && !utterance.cancelled.get()) {
-                    updateStateIfGen(gen) { cur ->
-                        cur.copy(
-                            isPlaying = false,
-                            isBuffering = false,
-                            statusError = "TTS synthesis failed (code=$enqueueStatus)",
-                        )
+            when (
+                val submitResult = submitSynthesizeToFile(
+                    engine = engine,
+                    text = liveChunk.spokenText,
+                    outFile = tempFile,
+                    utteranceId = utteranceId,
+                    expectedGen = gen,
+                    utterance = utterance,
+                )
+            ) {
+                SubmitSynthResult.Cancelled -> return@withContext ColdChunkOutcome.Failed
+                SubmitSynthResult.StaleBinding -> return@withContext ColdChunkOutcome.RebindNeeded
+                is SubmitSynthResult.Submitted -> {
+                    if (submitResult.status != TtsStatusCodes.SUCCESS) {
+                        if (generationCounter.get() == gen && !utterance.cancelled.get()) {
+                            bindCoordinator.invalidateIfMatches(expectedInstance = engine)
+                            transitionIfGen(
+                                gen = gen,
+                                action = PlaybackAction.Fail("TTS synthesis failed (code=${submitResult.status})"),
+                            )
+                        }
+                        return@withContext ColdChunkOutcome.Failed
+                    }
+                    if (submitResult.isFirstUtteranceOnBound) {
+                        // Cold-bound first utterance: defer lookahead until SynthEvent.Begin
+                        // so Chunk 1 does not contend with Chunk 0 on a cold TTS queue.
+                        deferLookaheadUntilBegin = true
+                    } else {
+                        onSynthesisEnqueued()
                     }
                 }
-                return@withContext ColdChunkOutcome.Failed
             }
 
-            // Cold utterance is now at head of TTS queue: immediately start prefetching next chunk!
-            onSynthesisEnqueued()
-
-            while (isActive && generationCounter.get() == gen && !utterance.cancelled.get()) {
-                val event = utterance.queue.poll(30_000L, TimeUnit.MILLISECONDS) ?: break
+            while (coroutineContext.isActive && generationCounter.get() == gen && !utterance.cancelled.get()) {
+                val event = utterance.queue.poll(platform.synthPollTimeoutMs, TimeUnit.MILLISECONDS)
+                if (event == null) {
+                    if (generationCounter.get() == gen && !utterance.cancelled.get()) {
+                        bindCoordinator.invalidateIfMatches(expectedInstance = engine)
+                        transitionIfGen(
+                            gen = gen,
+                            action = PlaybackAction.Fail("TTS synthesis timed out"),
+                        )
+                    }
+                    return@withContext ColdChunkOutcome.Failed
+                }
                 when (event) {
                     is SynthEvent.Begin -> {
+                        triggerDeferredLookaheadIfNeeded()
                         formatKnown = true
                         val live = liveTrackState.get()
                             ?: openAndPrimeTrack(event.sampleRateHz, event.audioEncoding, event.channelCount)
@@ -2212,6 +2309,7 @@ class TtsLookaheadEngine(
                                 null
                             }
                             if (headerWav != null) {
+                                triggerDeferredLookaheadIfNeeded()
                                 formatKnown = true
                                 preFormatBuffer.reset()
                                 val dataStart = headerWav.dataOffset.toInt().coerceIn(0, preBytes.size)
@@ -2234,6 +2332,7 @@ class TtsLookaheadEngine(
                         }
                     }
                     is SynthEvent.Done -> {
+                        triggerDeferredLookaheadIfNeeded()
                         val wav = WavAudioUtils.parseWavFile(tempFile)
                         if (!formatKnown) {
                             formatKnown = true
@@ -2332,7 +2431,7 @@ class TtsLookaheadEngine(
                         completedBuffer = savedBuffer
                         coldDspGate.complete(Unit)
 
-                        Log.d(
+                        platform.logDebug(
                             TAG,
                             "cold chunk $liveIdx done: streamedPcmBytes=$streamedPcmBytes " +
                                 "wavBytes=${wav?.dataSize} pcmBytes=${processed.pcmData.size} " +
@@ -2349,7 +2448,7 @@ class TtsLookaheadEngine(
                                 finalTotalFrames = streamedLiveFrames,
                             )
                             return@withContext if (generationCounter.get() == gen) {
-                                ColdChunkOutcome.Completed
+                                ColdChunkOutcome.Completed(producedAudio = true)
                             } else {
                                 ColdChunkOutcome.Failed
                             }
@@ -2362,13 +2461,18 @@ class TtsLookaheadEngine(
                                 hasSavedBuffer = savedBuffer != null,
                             ) && savedBuffer != null
                         ) {
-                            if (updateUiBuffering) {
-                                updateStateIfGen(gen) { cur -> cur.copy(isBuffering = false) }
-                            }
-                            return@withContext if (writeBufferedChunkToTrack(gen, chunkKey, savedBuffer, 0)) {
-                                ColdChunkOutcome.Completed
-                            } else {
-                                ColdChunkOutcome.Failed
+                            return@withContext when (
+                                writeBufferedChunkToTrack(
+                                    gen = gen,
+                                    chunkKey = chunkKey,
+                                    buffer = savedBuffer,
+                                    startByteOffset = 0,
+                                    totalSegments = totalSegments,
+                                )
+                            ) {
+                                BufferedWriteOutcome.Played -> ColdChunkOutcome.Completed(producedAudio = true)
+                                BufferedWriteOutcome.Empty -> ColdChunkOutcome.Completed(producedAudio = false)
+                                BufferedWriteOutcome.Failed -> ColdChunkOutcome.Failed
                             }
                         }
                         if (generationCounter.get() != gen) {
@@ -2377,14 +2481,16 @@ class TtsLookaheadEngine(
                         if (savedBuffer == null && synchronized(stateLock) { resolveChunkIndexLocked(chunkKey) == null }) {
                             return@withContext ColdChunkOutcome.DroppedByRemap
                         }
-                        return@withContext ColdChunkOutcome.Completed
+                        return@withContext ColdChunkOutcome.Completed(producedAudio = false)
                     }
                     is SynthEvent.Error -> {
-                        updateStateIfGen(gen) { cur ->
-                            cur.copy(
-                                isPlaying = false,
-                                isBuffering = false,
-                                statusError = "TTS error (code=${event.code})",
+                        if (event.code == TtsStatusCodes.ERROR_SERVICE || event.code == TtsStatusCodes.ERROR) {
+                            bindCoordinator.invalidateIfMatches(expectedInstance = engine)
+                        }
+                        if (generationCounter.get() == gen && !utterance.cancelled.get()) {
+                            transitionIfGen(
+                                gen = gen,
+                                action = PlaybackAction.Fail("TTS error (code=${event.code})"),
                             )
                         }
                         return@withContext ColdChunkOutcome.Failed
@@ -2425,7 +2531,7 @@ class TtsLookaheadEngine(
         chunk: SynthChunk,
         utteranceId: String,
         priorDspGate: CompletableDeferred<Unit>?,
-    ): SentenceAudioBuffer? = withContext(Dispatchers.IO) {
+    ): SentenceAudioBuffer? = withContext(platform.ioDispatcher) {
         if (generationCounter.get() != gen) return@withContext null
         if (chunk.spokenText.isBlank()) {
             return@withContext SentenceAudioBuffer(
@@ -2438,10 +2544,8 @@ class TtsLookaheadEngine(
             )
         }
 
-        val engine = ensureTtsBound() ?: return@withContext null
-        val tempFile = runCatching {
-            File.createTempFile("ttsreader_la_", ".wav", context.cacheDir)
-        }.getOrNull() ?: return@withContext null
+        val engine = bindCoordinator.ensureBound(enginePackage)?.instance ?: return@withContext null
+        val tempFile = platform.createTempWavFile("ttsreader_la_") ?: return@withContext null
 
         val utterance = ActiveUtterance(spokenText = chunk.spokenText, isLookahead = true)
         utteranceRouter.register(utteranceId, utterance)
@@ -2456,18 +2560,37 @@ class TtsLookaheadEngine(
         var streamedPcmBytes = 0L
 
         try {
-            val enqueueStatus = submitSynthesizeToFile(
-                engine = engine,
-                text = chunk.spokenText,
-                outFile = tempFile,
-                utteranceId = utteranceId,
-                expectedGen = gen,
-                utterance = utterance,
-            )
-            if (enqueueStatus != TextToSpeech.SUCCESS) return@withContext null
+            when (
+                val submitResult = submitSynthesizeToFile(
+                    engine = engine,
+                    text = chunk.spokenText,
+                    outFile = tempFile,
+                    utteranceId = utteranceId,
+                    expectedGen = gen,
+                    utterance = utterance,
+                )
+            ) {
+                SubmitSynthResult.Cancelled,
+                SubmitSynthResult.StaleBinding,
+                -> return@withContext null
+                is SubmitSynthResult.Submitted -> {
+                    if (submitResult.status != TtsStatusCodes.SUCCESS) {
+                        if (generationCounter.get() == gen && !utterance.cancelled.get()) {
+                            bindCoordinator.invalidateIfMatches(expectedInstance = engine)
+                        }
+                        return@withContext null
+                    }
+                }
+            }
 
-            while (isActive && generationCounter.get() == gen && !utterance.cancelled.get()) {
-                val event = utterance.queue.poll(30_000L, TimeUnit.MILLISECONDS) ?: return@withContext null
+            while (coroutineContext.isActive && generationCounter.get() == gen && !utterance.cancelled.get()) {
+                val event = utterance.queue.poll(platform.synthPollTimeoutMs, TimeUnit.MILLISECONDS)
+                if (event == null) {
+                    if (generationCounter.get() == gen && !utterance.cancelled.get()) {
+                        bindCoordinator.invalidateIfMatches(expectedInstance = engine)
+                    }
+                    return@withContext null
+                }
                 when (event) {
                     is SynthEvent.Begin -> {
                         formatKnown = true
@@ -2550,7 +2673,7 @@ class TtsLookaheadEngine(
                         // Wait for cold chunk DSP commit before running postProcessor to preserve sequential continuity.
                         priorDspGate?.await()
                         val (startSnapshot, fallbackTimebase) = synchronized(stateLock) {
-                            if (!isActive || generationCounter.get() != gen) return@withContext null
+                            if (!coroutineContext.isActive || generationCounter.get() != gen) return@withContext null
                             postProcessor.snapshotState() to markerTimebaseState.fallbackTimebase(chunkSpeechRate)
                         }
 
@@ -2573,7 +2696,7 @@ class TtsLookaheadEngine(
                             fallbackTimebase = fallbackTimebase,
                         )
                         val committed = synchronized(stateLock) {
-                            if (!isActive || generationCounter.get() != gen) {
+                            if (!coroutineContext.isActive || generationCounter.get() != gen) {
                                 false
                             } else {
                                 postProcessor.restoreState(localProc.snapshotState())
@@ -2595,7 +2718,13 @@ class TtsLookaheadEngine(
                             wordMarkers = processed.wordMarkers,
                         )
                     }
-                    is SynthEvent.Error, is SynthEvent.Stopped -> return@withContext null
+                    is SynthEvent.Error -> {
+                        if (event.code == TtsStatusCodes.ERROR_SERVICE || event.code == TtsStatusCodes.ERROR) {
+                            bindCoordinator.invalidateIfMatches(expectedInstance = engine)
+                        }
+                        return@withContext null
+                    }
+                    is SynthEvent.Stopped -> return@withContext null
                 }
             }
             return@withContext null
@@ -2605,103 +2734,26 @@ class TtsLookaheadEngine(
         }
     }
 
-    private suspend fun ensureTtsBound(): TextToSpeech? {
-        val wantedPkg = enginePackage
-        val existingToShutdown = synchronized(ttsLock) {
-            val existing = tts
-            if (existing != null && boundEnginePackage == wantedPkg) {
-                return existing
-            }
-            tts = null
-            boundEnginePackage = null
-            cachedVoicesByLowerName = emptyMap()
-            appliedVoiceName = null
-            existing
-        }
-        if (existingToShutdown != null) {
-            runCatching { existingToShutdown.shutdown() }.let { }
-        }
-
-        val deferred = CompletableDeferred<Int>()
-        var created: TextToSpeech? = null
-        withContext(Dispatchers.Main) {
-            created = runCatching {
-                if (wantedPkg.isNullOrBlank()) {
-                    TextToSpeech(context.applicationContext) { status -> deferred.complete(status) }
-                } else {
-                    TextToSpeech(context.applicationContext, { status -> deferred.complete(status) }, wantedPkg)
-                }
-            }.getOrNull()
-        }
-        val instance = created ?: return null
-        val status = withTimeoutOrNull(10_000L) { deferred.await() }
-        if (status != TextToSpeech.SUCCESS) {
-            withContext(Dispatchers.Main) { runCatching { instance.shutdown() }.let { } }
-            return null
-        }
-
-        val voiceMap = withContext(Dispatchers.Main) {
-            instance.setOnUtteranceProgressListener(progressListener)
-            runCatching {
-                instance.voices.orEmpty().associateBy { it.name.lowercase(Locale.ROOT) }
-            }.getOrDefault(emptyMap())
-        }
-
-        val supersededToShutdown = synchronized(ttsLock) {
-            val prev = tts
-            tts = instance
-            boundEnginePackage = wantedPkg
-            cachedVoicesByLowerName = voiceMap
-            appliedVoiceName = null
-            prev?.takeIf { it !== instance }
-        }
-        if (supersededToShutdown != null) {
-            runCatching { supersededToShutdown.shutdown() }.let { }
-        }
-        return instance
-    }
-
     private suspend fun submitSynthesizeToFile(
-        engine: TextToSpeech,
+        engine: TtsBindingHandle,
         text: String,
         outFile: File,
         utteranceId: String,
         expectedGen: Long,
         utterance: ActiveUtterance,
-    ): Int = withContext(Dispatchers.Main) {
+    ): SubmitSynthResult = withContext(platform.mainDispatcher) {
         if (!PauseSynthesisGuard.shouldSubmitSynthesis(
                 expectedGen = expectedGen,
                 currentGen = generationCounter.get(),
                 isUtteranceCancelled = utterance.cancelled.get(),
             )
         ) {
-            return@withContext TextToSpeech.ERROR
+            return@withContext SubmitSynthResult.Cancelled
         }
         val wantedVoice = voiceName
-        if (!wantedVoice.isNullOrBlank()) {
-            val matched = synchronized(ttsLock) {
-                cachedVoicesByLowerName[wantedVoice.lowercase(Locale.ROOT)]
-            }
-            if (matched != null && appliedVoiceName != matched.name) {
-                runCatching {
-                    engine.setVoice(matched)
-                    appliedVoiceName = matched.name
-                }.let { }
-            }
-        } else if (appliedVoiceName != null) {
-            runCatching {
-                engine.language = Locale.getDefault()
-                appliedVoiceName = null
-            }.let { }
-        }
-        runCatching { engine.setSpeechRate(speechRate) }.let { }
-        runCatching { engine.setPitch(pitch) }.let { }
-
-        val params = Bundle().apply {
-            if (enginePackage == TtsEngineDiscovery.GOOGLE_TTS_PACKAGE && !wantedVoice.isNullOrBlank()) {
-                putString(TtsEngineDiscovery.GOOGLE_DISABLE_FALLBACK_KEY, "true")
-            }
-        }
+        val wantedPkg = enginePackage
+        val rate = speechRate
+        val pitchVal = pitch
         synchronized(ttsLock) {
             if (!PauseSynthesisGuard.shouldSubmitSynthesis(
                     expectedGen = expectedGen,
@@ -2709,11 +2761,28 @@ class TtsLookaheadEngine(
                     isUtteranceCancelled = utterance.cancelled.get(),
                 )
             ) {
-                return@withContext TextToSpeech.ERROR
+                return@withContext SubmitSynthResult.Cancelled
             }
-            runCatching {
-                engine.synthesizeToFile(text, params, outFile, utteranceId)
-            }.getOrDefault(TextToSpeech.ERROR)
+            if (bindCoordinator.currentBoundInstanceLocked() !== engine) {
+                return@withContext SubmitSynthResult.StaleBinding
+            }
+            val status = runCatching {
+                engine.synthesizeToFile(
+                    text = text,
+                    outFile = outFile,
+                    utteranceId = utteranceId,
+                    voiceName = wantedVoice,
+                    enginePackage = wantedPkg,
+                    speechRate = rate,
+                    pitch = pitchVal,
+                )
+            }.getOrDefault(TtsStatusCodes.ERROR)
+            val isFirstOnBound = if (status == TtsStatusCodes.SUCCESS) {
+                bindCoordinator.markFirstUtteranceSubmittedLocked(engine)
+            } else {
+                false
+            }
+            SubmitSynthResult.Submitted(status = status, isFirstUtteranceOnBound = isFirstOnBound)
         }
     }
 
@@ -2722,7 +2791,7 @@ class TtsLookaheadEngine(
         sampleRateHz: Int,
         audioEncoding: Int,
         channelCount: Int,
-    ): AudioTrack? {
+    ): AudioTrackHandle? {
         val (existingToDrain, drainEndFrames, drainSampleRateHz) = synchronized(audioTrackLock) {
             if (generationCounter.get() != gen) return null
             val existing = audioTrack
@@ -2730,7 +2799,7 @@ class TtsLookaheadEngine(
                 trackSampleRate == sampleRateHz &&
                 trackEncoding == audioEncoding &&
                 trackChannels == channelCount &&
-                existing.state == AudioTrack.STATE_INITIALIZED
+                existing.isInitialized
             ) {
                 if (!trackFrameTracker.activateGeneration(gen)) return null
                 acousticClockTracker.configure(sampleRateHz)
@@ -2744,39 +2813,7 @@ class TtsLookaheadEngine(
         }
         if (generationCounter.get() != gen) return null
 
-        val channelMask = if (channelCount >= 2) {
-            AudioFormat.CHANNEL_OUT_STEREO
-        } else {
-            AudioFormat.CHANNEL_OUT_MONO
-        }
-        val bpf = WavAudioUtils.bytesPerFrame(audioEncoding, channelCount).coerceAtLeast(1)
-        val minBuf = AudioTrack.getMinBufferSize(sampleRateHz, channelMask, audioEncoding)
-            .coerceAtLeast(4096)
-        val bufferSizeBytes = WavAudioUtils.alignedByteLength(
-            maxOf(minBuf * 2, (sampleRateHz / 6) * bpf),
-            bpf,
-        ).coerceAtLeast(bpf)
-
-        val created = runCatching {
-            AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build(),
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setSampleRate(sampleRateHz)
-                        .setEncoding(audioEncoding)
-                        .setChannelMask(channelMask)
-                        .build(),
-                )
-                .setBufferSizeInBytes(bufferSizeBytes)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                .build()
-        }.getOrNull() ?: return null
+        val created = platform.createAudioTrack(sampleRateHz, audioEncoding, channelCount) ?: return null
 
         val published = synchronized(audioTrackLock) {
             if (generationCounter.get() != gen) {
@@ -2796,7 +2833,7 @@ class TtsLookaheadEngine(
             }
         }
         if (!published) {
-            runCatching { created.release() }.let { }
+            created.release()
             return null
         }
         return created
@@ -2813,8 +2850,8 @@ class TtsLookaheadEngine(
             if (generationCounter.get() != gen) return
             val currentTrack = audioTrack ?: return
             drainingGeneration = gen
-            val routedNow = if (currentTrack.state == AudioTrack.STATE_INITIALIZED) {
-                runCatching { currentTrack.routedDevice?.type ?: 0 }.getOrDefault(0)
+            val routedNow = if (currentTrack.isInitialized) {
+                currentTrack.readRoutedDeviceType()
             } else {
                 0
             }
@@ -2845,24 +2882,24 @@ class TtsLookaheadEngine(
                     synchronized(audioTrackLock) {
                         if (audioTrack === track &&
                             generationCounter.get() == gen &&
-                            track.state == AudioTrack.STATE_INITIALIZED &&
-                            track.playState == AudioTrack.PLAYSTATE_PLAYING
+                            track.isInitialized &&
+                            track.isPlaying
                         ) {
-                            runCatching { track.stop() }.let { }
+                            track.stop()
                         }
                     }
                 },
                 readHead = {
-                    if (track.state != AudioTrack.STATE_INITIALIZED) {
+                    if (!track.isInitialized) {
                         expectedEndFrames
                     } else {
-                        readPlaybackHeadUnsigned(track, expectedEndFrames)
+                        track.readPlaybackHeadUnsigned(expectedEndFrames)
                     }
                 },
                 readDeviceLatencyInfo = {
                     val routedNow = synchronized(audioTrackLock) {
-                        if (audioTrack === track && track.state == AudioTrack.STATE_INITIALIZED) {
-                            runCatching { track.routedDevice?.type ?: 0 }.getOrDefault(0)
+                        if (audioTrack === track && track.isInitialized) {
+                            track.readRoutedDeviceType()
                         } else {
                             0
                         }
@@ -2882,7 +2919,7 @@ class TtsLookaheadEngine(
                     synchronized(audioTrackLock) {
                         if (generationCounter.get() != gen) return@synchronized
                         if (audioTrack === track) {
-                            runCatching { track.release() }.let { }
+                            track.release()
                             audioTrack = null
                             trackSampleRate = 0
                             trackEncoding = 0
@@ -2907,11 +2944,9 @@ class TtsLookaheadEngine(
 
     private fun releaseAudioTrackImmediate() {
         synchronized(audioTrackLock) {
-            runCatching {
-                audioTrack?.pause()
-                audioTrack?.flush()
-                audioTrack?.release()
-            }.let { }
+            audioTrack?.pause()
+            audioTrack?.flush()
+            audioTrack?.release()
             audioTrack = null
             trackSampleRate = 0
             trackEncoding = 0
@@ -2926,7 +2961,7 @@ class TtsLookaheadEngine(
     }
 
     private fun writeSliceToTrack(
-        track: AudioTrack,
+        track: AudioTrackHandle,
         data: ByteArray,
         startOffset: Int,
         length: Int,
@@ -2936,9 +2971,7 @@ class TtsLookaheadEngine(
         var offset = startOffset
         val endOffset = startOffset + length
         while (offset < endOffset && generationCounter.get() == gen) {
-            val written = runCatching {
-                track.write(data, offset, endOffset - offset, AudioTrack.WRITE_BLOCKING)
-            }.getOrDefault(-1)
+            val written = track.writeBlocking(data, offset, endOffset - offset)
             if (written <= 0) break
             offset += written
             writtenTotal += written
@@ -2983,6 +3016,14 @@ internal class LookaheadJobController(
     fun currentGen(): Long = synchronized(lock) { lookaheadJobGen }
 
     fun cancelAndClear(): Job? = synchronized(lock) {
+        val prev = lookaheadJob
+        lookaheadJob = null
+        lookaheadJobGen = -1L
+        prev
+    }
+
+    fun cancelIfGen(gen: Long): Job? = synchronized(lock) {
+        if (lookaheadJobGen != gen) return null
         val prev = lookaheadJob
         lookaheadJob = null
         lookaheadJobGen = -1L

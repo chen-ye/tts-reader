@@ -97,6 +97,7 @@ import io.github.chenye.ttsreader.model.ExtractedDocument
 import io.github.chenye.ttsreader.model.ExtractionMethod
 import io.github.chenye.ttsreader.model.TextProgressMapper
 import io.github.chenye.ttsreader.service.PlaybackSnapshot
+import io.github.chenye.ttsreader.tts.PlaybackPhase
 import io.github.chenye.ttsreader.service.ReaderAccessibilityService
 import io.github.chenye.ttsreader.service.ReaderPlaybackService
 import io.github.chenye.ttsreader.service.ReaderTileService
@@ -507,15 +508,13 @@ private fun ReaderConsoleScreen(
             PlaybackSnapshot(
                 documentId = activeDoc.id,
                 title = activeDoc.title,
-                isPlaying = false,
-                isBuffering = false,
+                phase = PlaybackPhase.Idle,
                 currentSentenceIndex = clampedIdx,
                 currentCharOffsetInSentence = 0,
                 activeWordRange = null,
                 progressPercent = percent,
                 bufferedAheadMs = 0L,
                 totalSentences = segments.size,
-                statusError = null,
             )
         }
     }
@@ -665,7 +664,7 @@ private fun ReaderConsoleScreen(
                 totalSegments = segments.size,
                 onPlayPause = {
                     ensureNotificationPermissionIfNeeded()
-                    val action = if (effectivePlayback.isPlaying) {
+                    val action = if (effectivePlayback.isActive) {
                         ReaderPlaybackService.ACTION_PAUSE
                     } else {
                         ReaderPlaybackService.ACTION_SYNC_AND_PLAY
