@@ -90,8 +90,15 @@ android {
     }
 
     testOptions {
-        unitTests.isIncludeAndroidResources = true
         animationsDisabled = true
+        unitTests {
+            isIncludeAndroidResources = true
+            all {
+                if (JavaVersion.current().isCompatibleWith(JavaVersion.VERSION_24)) {
+                    it.jvmArgs("--enable-native-access=ALL-UNNAMED")
+                }
+            }
+        }
     }
 
     lint {

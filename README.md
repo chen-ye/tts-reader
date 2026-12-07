@@ -28,7 +28,7 @@ See [`QUIRKS.md`](QUIRKS.md) for provider-generic mitigations covering unscaled 
 
 ## Toolchain & SDK
 
-- **Gradle**: `9.9.3` (JDK 21)
+- **Gradle**: `9.9.3` (JDK 25 LTS; works on JDK 21+)
 - **Android Gradle Plugin**: `9.5.3` (AGP built-in Kotlin; `org.jetbrains.kotlin.android` is not applied)
 - **Kotlin / Compose Compiler**: `2.5.0` (`org.jetbrains.kotlin.plugin.compose`)
 - **Android SDK**: `compileSdk = 37` (`compileSdkMinor = 1`, `platforms;android-37.1`), `targetSdk = 37`, `minSdk = 30`
@@ -41,11 +41,7 @@ See [`QUIRKS.md`](QUIRKS.md) for provider-generic mitigations covering unscaled 
 ./gradlew clean testDebugUnitTest lintDebug assembleDebug --console=plain
 ```
 
-With Android Studio's bundled JBR on macOS:
-
-```bash
-./gradlew -Dorg.gradle.java.home="/Applications/Android Studio.app/Contents/jbr/Contents/Home" clean testDebugUnitTest lintDebug assembleDebug --console=plain
-```
+If no system JDK or `JAVA_HOME` is configured on macOS, you can fall back to Android Studio's bundled JBR with `JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" ./gradlew ...` (so both the `gradlew` wrapper and Gradle daemon use Studio's JBR).
 
 ### Testing (Robolectric UI & Instrumented E2E)
 
