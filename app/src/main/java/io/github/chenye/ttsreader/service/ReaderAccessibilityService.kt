@@ -456,5 +456,7 @@ class ReaderAccessibilityService : AccessibilityService() {
             service.triggerCapture(fromQuickSettings = true)
             return true
         }
+
+        internal fun connectedServiceForTests(): ReaderAccessibilityService? = instanceRef?.get()
     }
 }

@@ -1,6 +1,7 @@
 package io.github.chenye.ttsreader.tts
 
 import io.github.chenye.ttsreader.model.SentenceSegment
+import io.github.chenye.ttsreader.model.TextProgressMapper
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -30,6 +31,7 @@ class TtsLookaheadEngineStateTest {
 
     private class FakeAudioTrackHandle(
         private val onWriteSlice: ((totalWrittenBytes: Int) -> Unit)? = null,
+        private val onReadPlaybackHead: ((writtenBytes: Int) -> Long)? = null,
     ) : AudioTrackHandle {
         @Volatile
         override var isInitialized: Boolean = true
@@ -69,7 +71,8 @@ class TtsLookaheadEngineStateTest {
         }
 
         override fun readPlaybackHeadUnsigned(fallback: Long): Long {
-            return (writtenBytes.get() / bytesPerFrame).toLong()
+            val written = writtenBytes.get()
+            return onReadPlaybackHead?.invoke(written) ?: (written / bytesPerFrame).toLong()
         }
 
         override fun readRoutedDeviceType(): Int = 0
@@ -124,6 +127,7 @@ class TtsLookaheadEngineStateTest {
         private val onCreateTts: suspend (enginePackage: String?, id: Int) -> Unit = { _, _ -> },
         private val onShutdownTts: (id: Int) -> Unit = {},
         private val onWriteTrackSlice: ((totalWrittenBytes: Int) -> Unit)? = null,
+        private val onReadPlaybackHead: ((writtenBytes: Int) -> Long)? = null,
         private val onSynth: (SynthRequest) -> Int,
     ) : PlaybackPlatform {
         override val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
@@ -154,7 +158,7 @@ class TtsLookaheadEngineStateTest {
             audioEncoding: Int,
             channelCount: Int,
         ): AudioTrackHandle {
-            return FakeAudioTrackHandle(onWriteTrackSlice).also { createdTracks += it }
+            return FakeAudioTrackHandle(onWriteTrackSlice, onReadPlaybackHead).also { createdTracks += it }
         }
 
         fun cleanup() {
@@ -979,6 +983,125 @@ class TtsLookaheadEngineStateTest {
             assertEquals("Only Chunk 0 should have called synthesizeToFile", 1, synthCalls.get())
         } finally {
             allowShutdownExit.countDown()
+            engine.release()
+            platform.cleanup()
+        }
+    }
+
+    @Test
+    fun multiChunk15xPlaybackDoesNotJumpCursorAheadOrDipProgressOnBufferedWrite() = runBlocking {
+        val sampleRate = 24_000
+        val speechRate = 1.5f
+        val chunkPcm = buildAudiblePcm16(sampleRateHz = sampleRate, durationMs = 500) // 12,000 frames / 24,000 bytes
+        val pauseAfterChunk0Ms = ChunkPostProcessor.computeSyntacticPauseMs(
+            prevIsHeading = false,
+            prevBlockIndex = 0,
+            nextIsHeading = false,
+            nextBlockIndex = 1,
+            speechRate = speechRate,
+        )
+        val pauseAfterChunk0Bytes = WavAudioUtils.durationMsToAlignedBytes(
+            durationMs = pauseAfterChunk0Ms,
+            sampleRateHz = sampleRate,
+            audioEncoding = WavAudioUtils.ENCODING_PCM_16BIT,
+            channelCount = 1,
+        )
+        val chunk1WriteStartThresholdBytes = chunkPcm.size + pauseAfterChunk0Bytes
+
+        val chunk1WritingStarted = CompletableDeferred<Unit>()
+        val chunk1HoldReleased = AtomicBoolean(false)
+        val chunk1HoldGate = java.util.concurrent.CountDownLatch(1)
+        val simulatedHeadFrames = java.util.concurrent.atomic.AtomicLong(2_000L)
+        val pollsDuringChunk1Write = AtomicInteger(0)
+
+        val platform = FakePlaybackPlatform(
+            onWriteTrackSlice = { totalWrittenBytes ->
+                if (totalWrittenBytes > chunk1WriteStartThresholdBytes &&
+                    chunk1WritingStarted.complete(Unit)
+                ) {
+                    chunk1HoldGate.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                }
+            },
+            onReadPlaybackHead = { writtenBytes ->
+                val writtenFrames = (writtenBytes / 2).toLong()
+                if (!chunk1WritingStarted.isCompleted) {
+                    minOf(writtenFrames, 2_000L)
+                } else if (!chunk1HoldReleased.get()) {
+                    val cur = simulatedHeadFrames.get()
+                    val next = (cur + 1_500L).coerceAtMost(10_000L).coerceAtMost(writtenFrames)
+                    simulatedHeadFrames.set(next)
+                    if (pollsDuringChunk1Write.incrementAndGet() >= 4) {
+                        chunk1HoldReleased.set(true)
+                        chunk1HoldGate.countDown()
+                    }
+                    next
+                } else {
+                    val cur = simulatedHeadFrames.get()
+                    val next = (cur + 2_500L).coerceAtMost(writtenFrames)
+                    simulatedHeadFrames.set(next)
+                    next
+                }
+            },
+            onSynth = { req ->
+                req.listener.onBeginSynthesis(req.utteranceId, sampleRate, WavAudioUtils.ENCODING_PCM_16BIT, 1)
+                req.listener.onRangeStart(req.utteranceId, 0, 5, 800)
+                req.listener.onRangeStart(req.utteranceId, 16, 25, 4_500)
+                req.listener.onRangeStart(req.utteranceId, 35, 45, 8_500)
+                req.listener.onAudioAvailable(req.utteranceId, chunkPcm)
+                req.listener.onDone(req.utteranceId)
+                TtsStatusCodes.SUCCESS
+            },
+        )
+        val engine = TtsLookaheadEngine(platform)
+        val segments = listOf(
+            SentenceSegment(0, 0, "First paragraph sentence with enough characters to measure progress smoothly.", false, 0, 78),
+            SentenceSegment(1, 1, "Second paragraph sentence that must not jump ahead prematurely.", false, 79, 142),
+            SentenceSegment(2, 2, "Third paragraph sentence completing the test.", false, 143, 188),
+        )
+        val activeStates = CopyOnWriteArrayList<PlaybackEngineState>()
+        val collectorScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val collectJob = collectorScope.launch {
+            engine.state.collect { state ->
+                if (state.phase.isActive) {
+                    activeStates += state
+                }
+            }
+        }
+        try {
+            engine.updateSettings(
+                newEnginePackage = null,
+                newVoiceName = null,
+                newSpeechRate = speechRate,
+                newPitch = 1.0f,
+            )
+            engine.setDocument(segments, startIndex = 0)
+            engine.playOrResume()
+
+            chunk1WritingStarted.await()
+            val finalState = awaitTerminalOrCondition(engine) { it.phase is PlaybackPhase.Completed }
+            assertTrue("Expected Completed, got ${finalState.phase}", finalState.phase is PlaybackPhase.Completed)
+            assertTrue("Expected at least 4 clock polls while Chunk 1 wrote ahead", pollsDuringChunk1Write.get() >= 4)
+
+            val percents = activeStates.map {
+                TextProgressMapper.progressPercent(segments, it.currentSentenceIndex, it.currentCharOffsetInSentence)
+            }
+            assertTrue("Expected multiple progress emissions, got $percents", percents.size >= 4)
+
+            var maxSeen = 0
+            for ((idx, pct) in percents.withIndex()) {
+                assertTrue(
+                    "Progress dipped backward at emission $idx: $pct < $maxSeen in $percents " +
+                        "(sentences=${activeStates.map { it.currentSentenceIndex to it.currentCharOffsetInSentence }})",
+                    pct >= maxSeen,
+                )
+                maxSeen = pct
+            }
+            assertTrue("Expected progress to advance near end before completion, got $percents", maxSeen >= 75)
+        } finally {
+            chunk1HoldReleased.set(true)
+            chunk1HoldGate.countDown()
+            collectJob.cancel()
+            collectorScope.cancel()
             engine.release()
             platform.cleanup()
         }

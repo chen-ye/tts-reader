@@ -1207,6 +1207,7 @@ class TtsLookaheadEngine internal constructor(
                             buffer = cachedNow,
                             startByteOffset = activeOffset,
                             totalSegments = activeTotalSegs,
+                            allowInitialCursorUpdate = !hasPlayedAudibleChunk,
                             onPlaybackPrimed = {
                                 if (isFirstChunk || !hasPlayedAudibleChunk) {
                                     ensureLookaheadRunning(gen)
@@ -1348,6 +1349,7 @@ class TtsLookaheadEngine internal constructor(
                                 chunk = activeChunk,
                                 chunkKey = activeKey,
                                 totalSegments = activeTotalSegs,
+                                allowInitialCursorUpdate = !hasPlayedAudibleChunk,
                                 onSynthesisEnqueued = { ensureLookaheadRunning(gen) },
                             )
                         ) {
@@ -1848,6 +1850,7 @@ class TtsLookaheadEngine internal constructor(
         buffer: SentenceAudioBuffer,
         startByteOffset: Int,
         totalSegments: Int,
+        allowInitialCursorUpdate: Boolean,
         onPlaybackPrimed: (() -> Unit)? = null,
     ): BufferedWriteOutcome = withContext(platform.ioDispatcher) {
         if (buffer.pcmData.isEmpty()) return@withContext BufferedWriteOutcome.Empty
@@ -1898,11 +1901,16 @@ class TtsLookaheadEngine internal constructor(
         synchronized(stateLock) {
             if (generationCounter.get() != gen) return@withContext BufferedWriteOutcome.Failed
             val resolvedChunk = chunksByKey[chunkKey] ?: liveChunk
-            val pos = resolvedChunk?.resolvePlaybackPosition(
-                buffer.wordMarkers,
-                startFrameInChunk,
-                buffer.totalFrames,
-            )
+            val shouldUpdateCursor = allowInitialCursorUpdate && _state.value.phase !is PlaybackPhase.Playing
+            val pos = if (shouldUpdateCursor) {
+                resolvedChunk?.resolvePlaybackPosition(
+                    buffer.wordMarkers,
+                    startFrameInChunk,
+                    buffer.totalFrames,
+                )
+            } else {
+                null
+            }
             if (pos != null) {
                 currentSentenceIndex = pos.segmentIndex
             }
@@ -1911,13 +1919,23 @@ class TtsLookaheadEngine internal constructor(
                 gen = gen,
                 action = PlaybackAction.AudioReady,
                 updateFields = { cur ->
-                    cur.copy(
-                        currentSentenceIndex = pos?.segmentIndex ?: cur.currentSentenceIndex,
-                        currentCharOffsetInSentence = pos?.charOffsetInSentence ?: cur.currentCharOffsetInSentence,
-                        activeWordRange = pos?.activeWordRange ?: cur.activeWordRange,
-                        bufferedAheadMs = bufferModel.unplayedBufferedMs(chunkIdxForBuffer, alignedStart),
-                        totalSentences = totalSegments,
-                    )
+                    if (pos != null) {
+                        cur.copy(
+                            currentSentenceIndex = pos.segmentIndex,
+                            currentCharOffsetInSentence = pos.charOffsetInSentence,
+                            activeWordRange = pos.activeWordRange,
+                            bufferedAheadMs = bufferModel.unplayedBufferedMs(chunkIdxForBuffer, alignedStart),
+                            totalSentences = totalSegments,
+                        )
+                    } else {
+                        cur.copy(
+                            bufferedAheadMs = bufferModel.unplayedBufferedMs(
+                                currentChunkIndex,
+                                currentByteOffset,
+                            ),
+                            totalSentences = totalSegments,
+                        )
+                    }
                 },
             )
         }
@@ -1960,6 +1978,7 @@ class TtsLookaheadEngine internal constructor(
         chunk: SynthChunk,
         chunkKey: ChunkMatchKey,
         totalSegments: Int,
+        allowInitialCursorUpdate: Boolean,
         onSynthesisEnqueued: () -> Unit,
     ): ColdChunkOutcome = withContext(platform.ioDispatcher) {
         if (chunk.spokenText.isBlank()) {
@@ -2471,6 +2490,7 @@ class TtsLookaheadEngine internal constructor(
                                     buffer = savedBuffer,
                                     startByteOffset = 0,
                                     totalSegments = totalSegments,
+                                    allowInitialCursorUpdate = allowInitialCursorUpdate,
                                 )
                             ) {
                                 BufferedWriteOutcome.Played -> ColdChunkOutcome.Completed(producedAudio = true)

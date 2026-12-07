@@ -20,6 +20,7 @@ import android.os.Bundle
 import android.os.IBinder
 import android.os.SystemClock
 import io.github.chenye.ttsreader.R
+import io.github.chenye.ttsreader.ReaderApplication
 import io.github.chenye.ttsreader.model.DocumentRepository
 import io.github.chenye.ttsreader.model.SentenceSegment
 import io.github.chenye.ttsreader.model.TextProgressMapper
@@ -146,7 +147,12 @@ class ReaderPlaybackService : Service() {
         super.onCreate()
         preferences = ReaderPreferences.getInstance(applicationContext)
         DocumentRepository.ensureHydrated(applicationContext)
-        engine = TtsLookaheadEngine(applicationContext)
+        val platform = (application as? ReaderApplication)?.createPlaybackPlatform()
+        engine = if (platform != null) {
+            TtsLookaheadEngine(platform)
+        } else {
+            TtsLookaheadEngine(applicationContext)
+        }
         audioManager = getSystemService(AudioManager::class.java)
         notificationManager = getSystemService(NotificationManager::class.java)
         ensureNotificationChannel()
@@ -204,6 +210,7 @@ class ReaderPlaybackService : Service() {
             )
             isActive = true
         }
+        _sessionToken.value = mediaSession.sessionToken
 
         serviceScope.launch {
             preferences.settings.collectLatest { settings ->
@@ -305,11 +312,13 @@ class ReaderPlaybackService : Service() {
         abandonAudioFocus()
         engine.release()
         runCatching { notificationManager.cancel(NOTIFICATION_ID) }.let { }
+        _playbackSnapshot.value = PlaybackSnapshot()
         runCatching {
             mediaSession.isActive = false
             mediaSession.release()
         }.let { }
         serviceScope.cancel()
+        _sessionToken.value = null
         super.onDestroy()
     }
 
@@ -814,6 +823,9 @@ class ReaderPlaybackService : Service() {
 
         private val _playbackSnapshot = MutableStateFlow(PlaybackSnapshot())
         val playbackSnapshot: StateFlow<PlaybackSnapshot> = _playbackSnapshot.asStateFlow()
+
+        private val _sessionToken = MutableStateFlow<MediaSession.Token?>(null)
+        internal val sessionToken: StateFlow<MediaSession.Token?> = _sessionToken.asStateFlow()
 
         fun dispatchAction(context: Context, action: String, block: (Intent.() -> Unit)? = null) {
             val intent = Intent(context.applicationContext, ReaderPlaybackService::class.java).apply {

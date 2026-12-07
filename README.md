@@ -47,6 +47,15 @@ With Android Studio's bundled JBR on macOS:
 ./gradlew -Dorg.gradle.java.home="/Applications/Android Studio.app/Contents/jbr/Contents/Home" clean testDebugUnitTest lintDebug assembleDebug --console=plain
 ```
 
+### Testing (Robolectric UI & Instrumented E2E)
+
+- **Robolectric Compose UI tests**: Unit tests under `app/src/test/` run on Robolectric `4.18.1` with `@Config(sdk = [35])` and `unitTests.isIncludeAndroidResources = true`; `debugImplementation("androidx.compose.ui:ui-test-manifest")` isolates test activity manifest entries from `release` builds.
+- **Instrumented E2E tests**: `TestReaderRunner` swaps `ReaderApplication` for `TestReaderApplication` to inject test `PlaybackPlatform` doubles, `TestHostApp` + `TestHostAppComponentFactory` host the embedded Compose `WebViewTestHostActivity`, and `UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES` keeps `ReaderAccessibilityService` active during instrumentation. Run on an emulator with:
+
+```bash
+ANDROID_SERIAL=emulator-5554 ./gradlew connectedDebugAndroidTest --console=plain
+```
+
 ### Same-key local debug install (1Password)
 
 To build and install a local `debug` APK signed with the same key as GitHub Releases (updating in place over `prerelease` or tagged release installs without uninstalling):
