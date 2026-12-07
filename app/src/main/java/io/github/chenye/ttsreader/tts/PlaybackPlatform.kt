@@ -65,6 +65,8 @@ internal interface PlaybackPlatform {
     val ioDispatcher: CoroutineDispatcher
     val mainDispatcher: CoroutineDispatcher
     val synthPollTimeoutMs: Long
+    val lookaheadRetryDelayMs: Long
+        get() = 250L
     fun logDebug(tag: String, message: String)
     fun createTempWavFile(prefix: String): File?
     suspend fun createAndInitTts(

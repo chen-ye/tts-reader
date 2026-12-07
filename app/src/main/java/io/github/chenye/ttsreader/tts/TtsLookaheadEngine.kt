@@ -301,6 +301,9 @@ class TtsLookaheadEngine internal constructor(
 
     internal fun ttsBindStateForTests(): TtsBindState<TtsBindingHandle> = bindCoordinator.snapshotState()
 
+    internal fun inFlightDeferredForTests(chunkIndex: Int): CompletableDeferred<SentenceAudioBuffer?>? =
+        synchronized(stateLock) { inFlightSyntheses[chunkIndex]?.deferred }
+
     fun setDocument(newSegments: List<SentenceSegment>, startIndex: Int = 0) {
         val gen = generationCounter.incrementAndGet()
         cancelJobsAndAudio()
@@ -1828,7 +1831,7 @@ class TtsLookaheadEngine internal constructor(
                                     }
                                 }
                             } else if (generationCounter.get() == gen) {
-                                delay(250L)
+                                delay(platform.lookaheadRetryDelayMs)
                             }
                         }
                     } finally {

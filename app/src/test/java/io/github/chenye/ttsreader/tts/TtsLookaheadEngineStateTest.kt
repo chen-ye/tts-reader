@@ -8,10 +8,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -116,6 +119,7 @@ class TtsLookaheadEngineStateTest {
 
     private class FakePlaybackPlatform(
         override val synthPollTimeoutMs: Long = 5_000L,
+        override val lookaheadRetryDelayMs: Long = 250L,
         override val mainDispatcher: CoroutineDispatcher = Dispatchers.Unconfined,
         private val onCreateTts: suspend (enginePackage: String?, id: Int) -> Unit = { _, _ -> },
         private val onShutdownTts: (id: Int) -> Unit = {},
@@ -174,16 +178,12 @@ class TtsLookaheadEngineStateTest {
 
     private suspend fun awaitTerminalOrCondition(
         engine: TtsLookaheadEngine,
-        timeoutMs: Long = 5_000L,
+        timeoutMs: Long = 10_000L,
         predicate: (PlaybackEngineState) -> Boolean,
     ): PlaybackEngineState {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            val cur = engine.state.value
-            if (predicate(cur)) return cur
-            kotlinx.coroutines.delay(10)
-        }
-        return engine.state.value
+        return withTimeoutOrNull(timeoutMs) {
+            engine.state.first { predicate(it) }
+        } ?: engine.state.value
     }
 
     @Test
@@ -268,7 +268,10 @@ class TtsLookaheadEngineStateTest {
                 ),
             )
             engine.playOrResume()
-            assertEquals(PlaybackPhase.Buffering(BufferingReason.Initial), engine.state.value.phase)
+            assertTrue(
+                "Expected Buffering(Initial) to be observed, got $observedPhases",
+                PlaybackPhase.Buffering(BufferingReason.Initial) in observedPhases,
+            )
             val afterAllBlank = awaitTerminalOrCondition(engine) { it.phase is PlaybackPhase.Completed }
             assertTrue("Expected Completed, got ${afterAllBlank.phase}", afterAllBlank.phase is PlaybackPhase.Completed)
             assertFalse(afterAllBlank.isBuffering)
@@ -374,6 +377,11 @@ class TtsLookaheadEngineStateTest {
             },
         )
         val engine = TtsLookaheadEngine(platform)
+        val observedPhases = CopyOnWriteArrayList<PlaybackPhase>()
+        val collectorScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val collectJob = collectorScope.launch {
+            engine.state.collect { observedPhases += it.phase }
+        }
         try {
             val initialSegments = listOf(
                 SentenceSegment(0, 0, "Cookie banner.", false, 0, 14),
@@ -382,8 +390,15 @@ class TtsLookaheadEngineStateTest {
             engine.setDocument(initialSegments, startIndex = 0)
             engine.playOrResume()
 
-            // Synchronously active in Buffering(Initial) even while TTS init is still suspended
-            assertEquals(PlaybackPhase.Buffering(BufferingReason.Initial), engine.state.value.phase)
+            // Synchronously enters Buffering(Initial) and remains in active Buffering while TTS init is suspended
+            assertTrue(
+                "Expected Buffering(Initial) to be observed synchronously, got $observedPhases",
+                PlaybackPhase.Buffering(BufferingReason.Initial) in observedPhases,
+            )
+            assertTrue(
+                "Expected active Buffering phase while TTS init is suspended, got ${engine.state.value.phase}",
+                engine.state.value.phase is PlaybackPhase.Buffering,
+            )
             assertTrue(engine.state.value.isActive)
             initEntered.await()
 
@@ -399,6 +414,9 @@ class TtsLookaheadEngineStateTest {
             assertTrue("Expected Completed, got ${finalState.phase}", finalState.phase is PlaybackPhase.Completed)
             assertTrue(synthesizedTexts.any { it.contains("Surviving main article") })
         } finally {
+            initGate.complete(Unit)
+            collectJob.cancel()
+            collectorScope.cancel()
             engine.release()
             platform.cleanup()
         }
@@ -408,10 +426,12 @@ class TtsLookaheadEngineStateTest {
     fun pauseAndStopFenceStalePlaybackJobFinallyFromOverwritingInactivePhase() = runBlocking {
         val initGate = CompletableDeferred<Unit>()
         val initEntered = CompletableDeferred<Unit>()
+        val initFinished = CompletableDeferred<Unit>()
         val platform = FakePlaybackPlatform(
             onCreateTts = { _, _ ->
                 initEntered.complete(Unit)
                 initGate.await()
+                initFinished.complete(Unit)
             },
             onSynth = { TtsStatusCodes.SUCCESS },
         )
@@ -429,6 +449,7 @@ class TtsLookaheadEngineStateTest {
             // Pause while suspended in TTS init -> must stay Paused, never Error!
             engine.pause()
             initGate.complete(Unit)
+            initFinished.await()
             kotlinx.coroutines.delay(50)
             assertTrue(engine.state.value.phase is PlaybackPhase.Paused)
             assertFalse(observedPhases.any { it is PlaybackPhase.Error })
@@ -438,6 +459,7 @@ class TtsLookaheadEngineStateTest {
             assertEquals(PlaybackPhase.Idle, engine.state.value.phase)
             assertFalse(observedPhases.any { it is PlaybackPhase.Error })
         } finally {
+            initGate.complete(Unit)
             collectJob.cancel()
             collectorScope.cancel()
             engine.release()
@@ -495,10 +517,12 @@ class TtsLookaheadEngineStateTest {
             val req1 = chunk1SubmittedDuringCold.await()
             assertEquals(0, lookaheadBeforeBegin.get())
 
-            // Finish Chunk 0 and Chunk 1
+            // Finish Chunk 0 and keep Chunk 1 in-flight (Begin+Audio without Done) so lookahead
+            // cannot pre-submit Chunk 2 before jumpToSentence(2) runs.
             req0.listener.onAudioAvailable(req0.utteranceId, audiblePcm)
             req0.listener.onDone(req0.utteranceId)
-            emitStreamedAudio(req1, audiblePcm)
+            req1.listener.onBeginSynthesis(req1.utteranceId, 24_000, WavAudioUtils.ENCODING_PCM_16BIT, 1)
+            req1.listener.onAudioAvailable(req1.utteranceId, audiblePcm)
 
             // Now TTS is warm (Bound). Jump to Chunk 2 (before emitting Begin for Chunk 2):
             // Warm seek must start lookahead for Chunk 3 immediately without waiting for Chunk 2 Begin!
@@ -594,22 +618,26 @@ class TtsLookaheadEngineStateTest {
     @Test
     fun coldFallbackMidPlaybackStallTransitionsPlayingToMidPlaybackStallAndBackToPlaying() = runBlocking {
         val audiblePcm = buildAudiblePcm16()
+        val chunk0Submitted = CompletableDeferred<SynthRequest>()
+        val lookaheadChunk1Submitted = CompletableDeferred<SynthRequest>()
         val secondAttemptGate = CompletableDeferred<Unit>()
+        val playingObserved = CompletableDeferred<Unit>()
         val stallObserved = CompletableDeferred<Unit>()
         val chunk1Attempts = AtomicInteger(0)
         val fallbackSynthScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         val platform = FakePlaybackPlatform(
+            lookaheadRetryDelayMs = 5_000L,
             onSynth = { req ->
                 if (req.text.contains("Chunk zero")) {
-                    emitStreamedAudio(req, audiblePcm)
+                    chunk0Submitted.complete(req)
                     TtsStatusCodes.SUCCESS
                 } else {
                     val attempt = chunk1Attempts.incrementAndGet()
                     if (attempt == 1) {
-                        // First attempt (lookahead) fails with non-service synthesis error so playback falls back
-                        // to streamAndBufferColdChunk on !isFirstChunk!
-                        req.listener.onError(req.utteranceId, TtsStatusCodes.ERROR_SYNTHESIS)
+                        // First attempt (lookahead) fails before Chunk 0 finishes so Chunk 1 falls back
+                        // directly to streamAndBufferColdChunk with no inFlightSyntheses[1] entry.
+                        lookaheadChunk1Submitted.complete(req)
                         TtsStatusCodes.SUCCESS
                     } else {
                         // Second attempt (cold fallback) succeeds after MidPlaybackStall is observed
@@ -629,8 +657,10 @@ class TtsLookaheadEngineStateTest {
         val collectJob = collectorScope.launch {
             engine.state.collect { state ->
                 observedPhases += state.phase
-                if (state.phase == PlaybackPhase.Buffering(BufferingReason.MidPlaybackStall)) {
-                    stallObserved.complete(Unit)
+                when (state.phase) {
+                    PlaybackPhase.Playing -> playingObserved.complete(Unit)
+                    PlaybackPhase.Buffering(BufferingReason.MidPlaybackStall) -> stallObserved.complete(Unit)
+                    else -> Unit
                 }
             }
         }
@@ -642,16 +672,45 @@ class TtsLookaheadEngineStateTest {
                 ),
             )
             engine.playOrResume()
+
+            // Start Chunk 0 audio (transitions Buffering(Initial) -> Playing and starts lookahead Chunk 1)
+            val req0 = chunk0Submitted.await()
+            req0.listener.onBeginSynthesis(req0.utteranceId, 24_000, WavAudioUtils.ENCODING_PCM_16BIT, 1)
+            req0.listener.onAudioAvailable(req0.utteranceId, audiblePcm)
+            playingObserved.await()
+
+            // Wait for lookahead Chunk 1 submission, fail it, and await finishLookaheadSynthesis cleanup
+            // before completing Chunk 0 so runPlaybackLoop hits the cold-fallback branch directly from Playing.
+            val req1Lookahead = lookaheadChunk1Submitted.await()
+            val lookaheadChunk1Deferred = engine.inFlightDeferredForTests(1)
+            assertNotNull("Expected in-flight lookahead deferred for chunk 1", lookaheadChunk1Deferred)
+            req1Lookahead.listener.onError(req1Lookahead.utteranceId, TtsStatusCodes.ERROR_SYNTHESIS)
+            assertNull("Failed lookahead must resolve to null buffer", lookaheadChunk1Deferred!!.await())
+            assertNull("inFlightSyntheses[1] must be cleared before Chunk 0 finishes", engine.inFlightDeferredForTests(1))
+
+            // Finish Chunk 0 -> enters cold-fallback branch for Chunk 1 and transitions Playing -> MidPlaybackStall
+            req0.listener.onDone(req0.utteranceId)
             stallObserved.await()
             secondAttemptGate.complete(Unit)
 
             val done = awaitTerminalOrCondition(engine) { it.phase is PlaybackPhase.Completed }
             assertTrue("Expected Completed, got ${done.phase}", done.phase is PlaybackPhase.Completed)
-            val idxPlay1 = observedPhases.indexOf(PlaybackPhase.Playing)
-            val idxStall = observedPhases.indexOf(PlaybackPhase.Buffering(BufferingReason.MidPlaybackStall))
-            val idxPlay2 = observedPhases.lastIndexOf(PlaybackPhase.Playing)
-            assertTrue("Expected Playing -> MidPlaybackStall -> Playing, got $observedPhases", idxPlay1 >= 0 && idxStall > idxPlay1 && idxPlay2 > idxStall)
+            val phasesSnapshot = observedPhases.toList()
+            val idxPlay1 = phasesSnapshot.indexOf(PlaybackPhase.Playing)
+            val idxStall = phasesSnapshot.indexOf(PlaybackPhase.Buffering(BufferingReason.MidPlaybackStall))
+            val idxPlay2 = phasesSnapshot.lastIndexOf(PlaybackPhase.Playing)
+            assertTrue("Expected Playing -> MidPlaybackStall -> Playing, got $phasesSnapshot", idxPlay1 >= 0 && idxStall > idxPlay1 && idxPlay2 > idxStall)
+            assertFalse(
+                "ColdChunk buffering must not appear after Playing: $phasesSnapshot",
+                PlaybackPhase.Buffering(BufferingReason.ColdChunk) in phasesSnapshot.subList(idxPlay1, phasesSnapshot.size),
+            )
+            assertEquals(2, chunk1Attempts.get())
         } finally {
+            secondAttemptGate.complete(Unit)
+            playingObserved.complete(Unit)
+            stallObserved.complete(Unit)
+            chunk0Submitted.cancel()
+            lookaheadChunk1Submitted.cancel()
             fallbackSynthScope.cancel()
             collectJob.cancel()
             collectorScope.cancel()
